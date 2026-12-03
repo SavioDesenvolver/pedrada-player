@@ -1,0 +1,6 @@
+customtkinter>=5.2.2
+pygame>=2.5.2
+Pillow>=10.0.0
+mutagen>=1.47.0
+pypresence>=4.3.0
+requests>=2.31.0

@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+.pytest_cache/
+.ruff_cache/
+
+# Configurações e dados locais
+.env
+*.db
+*.db-wal
+*.db-shm
+stats.db
+pedrada_downloads/
+
+# Biblioteca de áudio e capas locais (evita subir músicas por acidente)
+*.mp3
+*.m4a
+*.wav
+*.ogg
+*.flac
+*.opus
+*.jpg
+*.jpeg
+*.webp
+*.png
+!docs/*.png
+
+# Sistema
+.DS_Store
+Thumbs.db
+desktop.ini
