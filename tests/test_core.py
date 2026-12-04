@@ -132,5 +132,27 @@ class ListeningStatsTest(unittest.TestCase):
             migrated.close()
 
 
+class ThemePaletteTest(unittest.TestCase):
+    def test_palette_mapping(self) -> None:
+        original = play.apply_theme("Pedra")
+        try:
+            old = play.current_palette()
+            play.apply_theme("Claro")
+            new = play.current_palette()
+            mapping = {
+                old[field].lower(): new[field].lower()
+                for field in play.THEME_FIELDS
+                if old[field].lower() != new[field].lower()
+            }
+            self.assertEqual(play._map_color(old["bg"], mapping), new["bg"])
+            self.assertEqual(
+                play._map_color(("transparent", old["panel"]), mapping),
+                ("transparent", new["panel"]),
+            )
+            self.assertIsNone(play._map_color("#abcdef", mapping))
+        finally:
+            play.apply_theme(original)
+
+
 if __name__ == "__main__":
     unittest.main()

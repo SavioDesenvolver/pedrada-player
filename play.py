@@ -91,7 +91,7 @@ else:
     ) / "pedrada-player"
 STATS_DB = Path(os.getenv("PEDRADA_STATS_DB", _default_data_dir / "stats.db"))
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.0.1"
 FONT = "Segoe UI"
 MUSIC_END_EVENT = pygame.USEREVENT + 17
 AUDIO_EXTENSIONS = {".mp3", ".m4a", ".wav", ".ogg", ".flac", ".opus"}
@@ -146,6 +146,9 @@ ROW_ACTIVE = "#1d2a22"
 ON_ACCENT = "#06130a"
 DOT_OFF = "#6b7280"
 
+COVER_SIZE = 280
+COVER_RADIUS = 22
+
 
 def apply_theme(name: str) -> str:
     """Aplica uma paleta nos globais e devolve o nome efetivamente usado."""
@@ -167,6 +170,66 @@ def apply_theme(name: str) -> str:
     ON_ACCENT = palette["on_accent"]
     DOT_OFF = palette["dot_off"]
     return chosen
+
+
+THEME_FIELDS = (
+    "bg", "panel", "hover", "accent", "accent_dark", "text", "muted",
+    "track", "scroll", "scroll_hover", "row_active", "on_accent", "dot_off",
+)
+
+# Opções de cor que podem existir nos widgets do CustomTkinter. As que não
+# existirem no widget consultado simplesmente são ignoradas.
+_COLOR_OPTIONS = (
+    "fg_color", "bg_color", "text_color", "hover_color", "border_color",
+    "progress_color", "button_color", "button_hover_color",
+    "scrollbar_button_color", "scrollbar_button_hover_color",
+    "selected_color", "selected_hover_color",
+    "unselected_color", "unselected_hover_color",
+    "dropdown_fg_color", "dropdown_hover_color", "dropdown_text_color",
+    "placeholder_text_color",
+    # Widgets internos do Tk (canvas, entry) usam bg em vez de fg_color.
+    "bg", "background",
+)
+
+
+def current_palette() -> dict[str, str]:
+    """Cópia da paleta atualmente aplicada nos globais."""
+    return {field: globals()[field.upper()] for field in THEME_FIELDS}
+
+
+def _map_color(value: Any, mapping: dict[str, str]) -> Any:
+    """Traduz uma cor (ou lista de cores) da paleta antiga para a nova."""
+    if isinstance(value, str):
+        return mapping.get(value.lower())
+    if isinstance(value, (list, tuple)):
+        mapped = tuple(_map_color(item, mapping) or item for item in value)
+        if mapped != tuple(value):
+            return mapped
+    return None
+
+
+def recolor_tree(widget: Any, mapping: dict[str, str]) -> None:
+    """Recolore uma árvore de widgets sem destruir nem recriar nada."""
+    if not mapping:
+        return
+    for option in _COLOR_OPTIONS:
+        try:
+            value = widget.cget(option)
+        except Exception:
+            continue
+        replacement = _map_color(value, mapping)
+        if replacement is None:
+            continue
+        try:
+            widget.configure(**{option: replacement})
+        except Exception:
+            pass
+    try:
+        children = widget.winfo_children()
+    except Exception:
+        return
+    for child in children:
+        recolor_tree(child, mapping)
 
 
 def _config_path() -> Path:
@@ -954,7 +1017,13 @@ class StatsWindow(ctk.CTkToplevel):
         self.configure(fg_color=BG)
         self.transient(master)
         self._period_days: int | None = 30
+        self._build()
 
+    def _build(self) -> None:
+        """Monta (ou remonta) o conteúdo do painel com a paleta atual."""
+        for widget in self.winfo_children():
+            widget.destroy()
+        self.configure(fg_color=BG)
         header = ctk.CTkFrame(self, fg_color="transparent")
         header.pack(fill="x", padx=20, pady=(16, 4))
         ctk.CTkLabel(
@@ -972,7 +1041,11 @@ class StatsWindow(ctk.CTkToplevel):
             unselected_color=PANEL, unselected_hover_color=HOVER,
             text_color=TEXT, font=(FONT, 11),
         )
-        self.period.set("30 dias")
+        current_period = next(
+            (name for name, days in self.PERIODS.items() if days == self._period_days),
+            "Tudo",
+        )
+        self.period.set(current_period)
         self.period.pack(side="right")
 
         self.subtitle = ctk.CTkLabel(
@@ -994,6 +1067,10 @@ class StatsWindow(ctk.CTkToplevel):
 
     def refresh(self) -> None:
         self._render()
+
+    def apply_theme(self, _mapping: dict[str, str] | None = None) -> None:
+        """Remonta o conteúdo com a nova paleta, sem fechar a janela."""
+        self._build()
 
     def _render(self) -> None:
         self.player.stats.flush()
@@ -1251,6 +1328,7 @@ class PedradaPlayer:
         self.root = root
         self.config = dict(config or {})
         self.theme_name = apply_theme(str(self.config.get("theme", DEFAULT_THEME)))
+        ctk.set_appearance_mode("light" if self.theme_name in LIGHT_THEMES else "dark")
         self.root.title(f"Pedrada Player {APP_VERSION}")
         self.root.geometry("520x820")
         self.root.minsize(430, 680)
@@ -1305,87 +1383,96 @@ class PedradaPlayer:
 
     # ---------- Interface ----------
     def _build_ui(self) -> None:
-        ctk.set_appearance_mode("light" if self.theme_name in LIGHT_THEMES else "dark")
         self.root.configure(fg_color=BG)
         header = ctk.CTkFrame(self.root, fg_color="transparent")
-        header.pack(fill="x", padx=18, pady=(16, 4))
+        header.pack(fill="x", padx=18, pady=(14, 5))
 
         ctk.CTkButton(
-            header, text="▣  Selecionar pasta", command=self.pick_folder,
+            header, text="▣  Pasta", command=self.pick_folder,
             fg_color=PANEL, hover_color=HOVER, text_color=TEXT,
-            corner_radius=12, height=38, font=(FONT, 12, "bold"),
+            corner_radius=11, height=36, font=(FONT, 11, "bold"),
         ).pack(side="left")
 
         ctk.CTkButton(
             header, text="▤  Status", command=self.show_status,
             fg_color=PANEL, hover_color=HOVER, text_color=TEXT,
-            corner_radius=12, height=38, font=(FONT, 12, "bold"),
-        ).pack(side="left", padx=(8, 0))
+            corner_radius=11, height=36, font=(FONT, 11, "bold"),
+        ).pack(side="left", padx=(7, 0))
 
         self.theme_menu = ctk.CTkOptionMenu(
             header, values=list(THEMES), variable=self.theme_var,
-            command=self._change_theme, width=112, height=38,
+            command=self._change_theme, width=104, height=36,
             fg_color=PANEL, button_color=PANEL, button_hover_color=HOVER,
             text_color=TEXT, dropdown_fg_color=PANEL, dropdown_hover_color=HOVER,
-            dropdown_text_color=TEXT, font=(FONT, 11),
+            dropdown_text_color=TEXT, font=(FONT, 10),
         )
         self.theme_menu.pack(side="right")
 
         info_row = ctk.CTkFrame(self.root, fg_color="transparent")
-        info_row.pack(fill="x", padx=18, pady=(0, 7))
+        info_row.pack(fill="x", padx=18, pady=(0, 6))
         self.folder_label = ctk.CTkLabel(
             info_row, text="Nenhuma pasta selecionada", text_color=MUTED,
-            font=(FONT, 11), anchor="w",
+            font=(FONT, 10), anchor="w",
         )
         self.folder_label.pack(side="left", fill="x", expand=True)
 
         rpc_frame = ctk.CTkFrame(info_row, fg_color="transparent")
         rpc_frame.pack(side="right")
-        self.rpc_dot = ctk.CTkLabel(rpc_frame, text="●", text_color=DOT_OFF, font=(FONT, 14))
-        self.rpc_dot.pack(side="left", padx=(0, 5))
-        self.rpc_label = ctk.CTkLabel(rpc_frame, text="Conectando RPC", text_color=MUTED, font=(FONT, 10))
+        self.rpc_dot = ctk.CTkLabel(rpc_frame, text="●", text_color=DOT_OFF, font=(FONT, 13))
+        self.rpc_dot.pack(side="left", padx=(0, 4))
+        self.rpc_label = ctk.CTkLabel(rpc_frame, text="Conectando RPC", text_color=MUTED, font=(FONT, 9))
         self.rpc_label.pack(side="left")
 
-        search_row = ctk.CTkFrame(self.root, fg_color="transparent")
-        search_row.pack(fill="x", padx=18, pady=(0, 7))
+        # Busca, filtro e limpar ficam dentro de uma única barra arredondada
+        # para não parecerem três controles soltos.
+        search_row = ctk.CTkFrame(self.root, fg_color=PANEL, corner_radius=12, height=40)
+        search_row.pack(fill="x", padx=18, pady=(0, 6))
+        search_row.pack_propagate(False)
         self.search_entry = ctk.CTkEntry(
-            search_row, textvariable=self.search_var, height=36,
-            placeholder_text="Buscar título, artista ou álbum",
-            fg_color=PANEL, border_color=TRACK, text_color=TEXT,
+            search_row, height=36, border_width=0,
+            placeholder_text="Buscar música, artista ou álbum",
+            fg_color="transparent", text_color=TEXT,
             placeholder_text_color=MUTED, font=(FONT, 11),
         )
-        self.search_entry.pack(side="left", fill="x", expand=True)
+        self.search_entry.pack(side="left", fill="both", expand=True, padx=(10, 0), pady=2)
+        self.search_entry.bind("<KeyRelease>", self._on_search_key)
+        self.search_entry.bind("<FocusOut>", self._on_search_key)
+        self.search_entry.bind("<<Paste>>", self._sync_search_soon)
+        self.search_entry.bind("<<Cut>>", self._sync_search_soon)
         self.filter_menu = ctk.CTkOptionMenu(
             search_row, values=["Tudo", "Título", "Artista", "Álbum"],
             variable=self.filter_var, command=self._change_filter,
-            width=94, height=36, fg_color=PANEL, button_color=PANEL,
-            button_hover_color=HOVER, text_color=TEXT,
+            width=82, height=30, fg_color=PANEL, button_color=PANEL,
+            button_hover_color=HOVER, text_color=MUTED,
             dropdown_fg_color=PANEL, dropdown_hover_color=HOVER,
             dropdown_text_color=TEXT, font=(FONT, 10),
         )
-        self.filter_menu.pack(side="left", padx=(6, 0))
+        self.filter_menu.pack(side="left", padx=(2, 0))
         ctk.CTkButton(
-            search_row, text="✕", width=36, height=36, command=self._clear_filter,
-            fg_color=PANEL, hover_color=HOVER, text_color=TEXT,
-            corner_radius=10, font=(FONT, 12),
-        ).pack(side="left", padx=(6, 0))
+            search_row, text="✕", width=26, height=26, command=self._clear_filter,
+            fg_color="transparent", hover_color=HOVER, text_color=MUTED,
+            corner_radius=8, font=(FONT, 11),
+        ).pack(side="left", padx=(0, 7))
 
-        self.cover_frame = ctk.CTkFrame(self.root, fg_color=PANEL, corner_radius=24, width=310, height=310)
-        self.cover_frame.pack(pady=5)
+        self.cover_frame = ctk.CTkFrame(
+            self.root, fg_color=PANEL, corner_radius=COVER_RADIUS,
+            width=COVER_SIZE, height=COVER_SIZE,
+        )
+        self.cover_frame.pack(pady=(4, 2))
         self.cover_frame.pack_propagate(False)
         self.cover_label = ctk.CTkLabel(self.cover_frame, text="")
         self.cover_label.pack(fill="both", expand=True)
         self._show_cover(None)
 
-        self.title_label = ctk.CTkLabel(self.root, text="Escolha uma pasta", text_color=TEXT, font=(FONT, 18, "bold"), wraplength=450, justify="center")
-        self.title_label.pack(pady=(12, 0))
-        self.artist_label = ctk.CTkLabel(self.root, text="", text_color=ACCENT, font=(FONT, 13), wraplength=450, justify="center")
+        self.title_label = ctk.CTkLabel(self.root, text="Escolha uma pasta", text_color=TEXT, font=(FONT, 17, "bold"), wraplength=450, justify="center")
+        self.title_label.pack(pady=(10, 0))
+        self.artist_label = ctk.CTkLabel(self.root, text="", text_color=ACCENT, font=(FONT, 12), wraplength=450, justify="center")
         self.artist_label.pack(pady=(0, 2))
-        self.num_label = ctk.CTkLabel(self.root, text="", text_color=MUTED, font=(FONT, 10, "bold"))
+        self.num_label = ctk.CTkLabel(self.root, text="", text_color=MUTED, font=(FONT, 9, "bold"))
         self.num_label.pack()
 
         progress_frame = ctk.CTkFrame(self.root, fg_color="transparent")
-        progress_frame.pack(fill="x", padx=26, pady=(10, 0))
+        progress_frame.pack(fill="x", padx=24, pady=(9, 0))
         self.progress = ctk.CTkSlider(
             progress_frame, from_=0, to=1, height=14, command=self._seek,
             progress_color=ACCENT, button_color=ACCENT, button_hover_color=ACCENT_DARK, fg_color=TRACK,
@@ -1393,14 +1480,21 @@ class PedradaPlayer:
         self.progress.pack(fill="x")
 
         time_frame = ctk.CTkFrame(self.root, fg_color="transparent")
-        time_frame.pack(fill="x", padx=28, pady=(2, 0))
-        self.time_label = ctk.CTkLabel(time_frame, text="0:00 / 0:00", text_color=MUTED, font=(FONT, 10))
+        time_frame.pack(fill="x", padx=26, pady=(2, 0))
+        self.time_label = ctk.CTkLabel(time_frame, text="0:00 / 0:00", text_color=MUTED, font=(FONT, 9))
         self.time_label.pack(side="left")
-        self.vol_label = ctk.CTkLabel(time_frame, text=f"Vol {self.initial_volume}%", text_color=MUTED, font=(FONT, 10))
+        self.vol_label = ctk.CTkLabel(time_frame, text=f"Vol {self.initial_volume}%", text_color=MUTED, font=(FONT, 9))
         self.vol_label.pack(side="right")
+        self.volume = ctk.CTkSlider(
+            time_frame, from_=0, to=100, number_of_steps=100, width=104, height=10,
+            command=self._volume, progress_color=ACCENT, button_color=ACCENT,
+            button_hover_color=ACCENT_DARK, fg_color=TRACK,
+        )
+        self.volume.set(self.initial_volume)
+        self.volume.pack(side="right", padx=(8, 8))
 
         controls = ctk.CTkFrame(self.root, fg_color="transparent")
-        controls.pack(pady=(7, 3))
+        controls.pack(pady=(6, 2))
         self.shuffle_btn = self._control_button(controls, "⇄", 40, self.toggle_shuffle)
         self.shuffle_btn.pack(side="left", padx=(0, 2))
         self._control_button(controls, "⏮", 44, self.prev).pack(side="left", padx=6)
@@ -1413,20 +1507,11 @@ class PedradaPlayer:
         self.repeat_btn = self._control_button(controls, "↻", 40, self.cycle_repeat)
         self.repeat_btn.pack(side="left", padx=(2, 0))
 
-        volume_frame = ctk.CTkFrame(self.root, fg_color="transparent")
-        volume_frame.pack(fill="x", padx=65, pady=(2, 7))
-        self.volume = ctk.CTkSlider(
-            volume_frame, from_=0, to=100, number_of_steps=100, height=12, command=self._volume,
-            progress_color=ACCENT, button_color=ACCENT, button_hover_color=ACCENT_DARK, fg_color=TRACK,
-        )
-        self.volume.set(self.initial_volume)
-        self.volume.pack(fill="x")
-
         self.playlist = ctk.CTkScrollableFrame(
             self.root, fg_color=PANEL, corner_radius=16,
             scrollbar_button_color=SCROLL, scrollbar_button_hover_color=SCROLL_HOVER,
         )
-        self.playlist.pack(fill="both", expand=True, padx=18, pady=(4, 16))
+        self.playlist.pack(fill="both", expand=True, padx=18, pady=(6, 14))
 
         self.root.bind("<space>", self._key_space)
         self.root.bind("<Right>", self._key_next)
@@ -1481,9 +1566,19 @@ class PedradaPlayer:
         self.filter_var.set("Tudo")
         self.filter_field = "Tudo"
         self.play_history.clear()
-        self.folder_label.configure(text=f"{folder} · {len(self.tracks)} faixas")
-        self._render_playlist()
+        if hasattr(self, "search_entry") and self.search_entry.get():
+            self.search_entry.delete(0, "end")
+        self.folder_label.configure(text=f"{Path(folder).name} · {len(self.tracks)} faixas")
+        self._build_playlist()
         self.play_track(0)
+
+    def _on_search_key(self, _event: Any = None) -> None:
+        """Mantém a variável de busca sincronizada com o campo de texto."""
+        self.search_var.set(self.search_entry.get())
+
+    def _sync_search_soon(self, _event: Any = None) -> None:
+        """Sincroniza depois de colar/recortar, quando o texto já mudou."""
+        self.root.after_idle(self._on_search_key)
 
     def _schedule_filter(self) -> None:
         if not hasattr(self, "playlist"):
@@ -1500,6 +1595,8 @@ class PedradaPlayer:
         self._render_playlist()
 
     def _clear_filter(self) -> None:
+        if hasattr(self, "search_entry") and self.search_entry.get():
+            self.search_entry.delete(0, "end")
         self.search_var.set("")
         self.filter_var.set("Tudo")
         self.filter_field = "Tudo"
@@ -1521,37 +1618,50 @@ class PedradaPlayer:
             )
         return query in normalize_text(haystack)
 
-    def _render_playlist(self) -> None:
+    def _build_playlist(self) -> None:
+        """Cria as linhas uma única vez; a busca só mostra ou esconde."""
         if not hasattr(self, "playlist"):
             return
-        self._filter_after_id = None
         for widget in self.playlist.winfo_children():
             widget.destroy()
         self.row_buttons.clear()
-        query = normalize_text(self.search_var.get().strip())
-        field = self.filter_var.get()
-        self.visible_indices = []
         for index, track in enumerate(self.tracks):
-            if not self._track_matches(track, query, field):
-                continue
-            self.visible_indices.append(index)
             prefix = f"{track.number:02d} · " if track.number is not None else ""
             label = prefix + track.display_title
             if track.artist:
                 label += f"   —   {track.artist}"
-            button = ctk.CTkButton(
-                self.playlist, text=label, anchor="w", height=39,
+            self.row_buttons[index] = ctk.CTkButton(
+                self.playlist, text=label, anchor="w", height=35,
                 command=lambda i=index: self.play_track(i),
                 fg_color="transparent", hover_color=HOVER, text_color=TEXT,
-                corner_radius=10, font=(FONT, 12),
+                corner_radius=9, font=(FONT, 11),
             )
-            button.pack(fill="x", padx=4, pady=1)
-            self.row_buttons[index] = button
-        if not self.visible_indices:
-            ctk.CTkLabel(
-                self.playlist, text="Nenhuma faixa encontrada.",
-                text_color=MUTED, font=(FONT, 12),
-            ).pack(pady=30)
+        self.empty_label = ctk.CTkLabel(
+            self.playlist, text="Nenhuma faixa encontrada.",
+            text_color=MUTED, font=(FONT, 12),
+        )
+        self._render_playlist()
+
+    def _render_playlist(self) -> None:
+        if not hasattr(self, "playlist") or not hasattr(self, "empty_label"):
+            return
+        self._filter_after_id = None
+        query = normalize_text(self.search_var.get().strip())
+        field = self.filter_var.get()
+        self.visible_indices = [
+            index for index, track in enumerate(self.tracks)
+            if self._track_matches(track, query, field)
+        ]
+        # Reempacota na ordem original: esconder/mostrar sem recriar mantém a
+        # interface estável e evita o piscar a cada tecla digitada.
+        for button in self.row_buttons.values():
+            button.pack_forget()
+        for index in self.visible_indices:
+            self.row_buttons[index].pack(fill="x", padx=0, pady=0)
+        if self.visible_indices:
+            self.empty_label.pack_forget()
+        else:
+            self.empty_label.pack(pady=30)
         self._highlight_playlist()
 
     def _highlight_playlist(self) -> None:
@@ -1636,14 +1746,14 @@ class PedradaPlayer:
     def _update_mode_buttons(self) -> None:
         if hasattr(self, "shuffle_btn"):
             self.shuffle_btn.configure(
-                text_color=ACCENT if self.shuffle else MUTED,
+                text_color=self.accent if self.shuffle else MUTED,
                 fg_color=ROW_ACTIVE if self.shuffle else "transparent",
             )
         if hasattr(self, "repeat_btn"):
             labels = {"off": "↻", "all": "↻", "one": "↻¹"}
             self.repeat_btn.configure(
                 text=labels[self.repeat_mode],
-                text_color=ACCENT if self.repeat_mode != "off" else MUTED,
+                text_color=self.accent if self.repeat_mode != "off" else MUTED,
                 fg_color=ROW_ACTIVE if self.repeat_mode != "off" else "transparent",
             )
 
@@ -1950,6 +2060,9 @@ class PedradaPlayer:
 
     def _apply_accent(self, image: Image.Image | None) -> None:
         self.accent = dominant_color(image)
+        self._apply_accent_colors()
+
+    def _apply_accent_colors(self) -> None:
         dark = self._darken(self.accent)
         self.play_btn.configure(
             fg_color=self.accent, hover_color=dark, text_color=readable_text(self.accent),
@@ -1962,40 +2075,35 @@ class PedradaPlayer:
         name = str(name)
         if name == self.theme_name:
             return
+        old_palette = current_palette()
         self.theme_name = apply_theme(name)
         self.theme_var.set(self.theme_name)
-        if self.stats_window is not None and self.stats_window.winfo_exists():
-            self.stats_window.destroy()
-        self.stats_window = None
-        self._rebuild_ui()
-        self._save_preferences()
+        ctk.set_appearance_mode("light" if self.theme_name in LIGHT_THEMES else "dark")
+        new_palette = current_palette()
 
-    def _rebuild_ui(self) -> None:
-        volume = int(self.volume.get()) if hasattr(self, "volume") else self.initial_volume
-        self.initial_volume = volume
-        position = self.current_position()
-        self.position = position
-        self.position_anchor = time.monotonic()
-        for widget in self.root.winfo_children():
-            widget.destroy()
-        self.row_buttons.clear()
-        self._build_ui()
-        self.folder_label.configure(
-            text=f"{self.folder} · {len(self.tracks)} faixas"
-            if self.folder else "Nenhuma pasta selecionada"
-        )
-        self.theme_var.set(self.theme_name)
-        self._render_playlist()
-        if 0 <= self.current < len(self.tracks):
-            self._refresh_track_ui()
-            self.progress.configure(to=max(1.0, self.tracks[self.current].duration))
-            self.progress.set(self.position)
-            self.time_label.configure(
-                text=f"{format_time(self.position)} / "
-                     f"{format_time(self.tracks[self.current].duration)}"
-            )
+        # Sem faixa tocando, o acento volta a ser o da paleta. Com uma faixa
+        # tocando, ele continua vindo da capa e é reaplicado logo abaixo.
+        if self.current < 0:
+            self.accent = ACCENT
+        mapping = {
+            old_palette[field].lower(): new_palette[field].lower()
+            for field in THEME_FIELDS
+            if old_palette[field].lower() != new_palette[field].lower()
+        }
+        recolor_tree(self.root, mapping)
+        self.root.configure(fg_color=BG)
+        self._apply_accent_colors()
+        self._highlight_playlist()
         self._update_mode_buttons()
-        self._update_play_button()
+        cover = (
+            self.tracks[self.current].cover
+            if 0 <= self.current < len(self.tracks)
+            else None
+        )
+        self._show_cover(cover)
+        if self.stats_window is not None and self.stats_window.winfo_exists():
+            self.stats_window.apply_theme(mapping)
+        self._save_preferences()
 
     def _save_preferences(self) -> None:
         self.config.update({
@@ -2018,11 +2126,15 @@ class PedradaPlayer:
 
     def _show_cover(self, image: Image.Image | None) -> None:
         if image is None:
-            image = Image.new("RGB", (310, 310), PANEL)
+            image = Image.new("RGB", (COVER_SIZE, COVER_SIZE), PANEL)
             draw = ImageDraw.Draw(image)
-            draw.text((155, 155), "♪", fill=SCROLL_HOVER, anchor="mm")
-        display = rounded_image(image, 302, 24)
-        self.cover_photo = ctk.CTkImage(light_image=display, dark_image=display, size=(302, 302))
+            draw.text(
+                (COVER_SIZE // 2, COVER_SIZE // 2), "♪",
+                fill=SCROLL_HOVER, anchor="mm",
+            )
+        inner = COVER_SIZE - 8
+        display = rounded_image(image, inner, COVER_RADIUS)
+        self.cover_photo = ctk.CTkImage(light_image=display, dark_image=display, size=(inner, inner))
         self.cover_label.configure(image=self.cover_photo)
 
     def _on_close(self) -> None:

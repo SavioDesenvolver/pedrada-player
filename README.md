@@ -134,7 +134,7 @@ O executável é gerado em `dist/`. Ele já inclui Python, CustomTkinter, pygame
 python -m unittest discover -s tests -v
 ```
 
-Os testes cobrem a leitura recursiva de pastas, a normalização da busca, a migração do banco de estatísticas e as agregações por álbum e gênero.
+Os testes cobrem a leitura recursiva de pastas, a normalização da busca, a migração do banco de estatísticas, as agregações por álbum e gênero e o mapeamento de cores dos temas.
 
 ---
 
@@ -183,7 +183,7 @@ O menu de temas no topo oferece quatro paletas:
 | **Neon** | Escuro com roxo |
 | **Claro** | Claro com verde |
 
-O tema escolhido é salvo em `~/.config/pedrada-player/config.json` (Linux) ou `%APPDATA%\pedrada-player\config.json` (Windows). A cor de destaque continua sendo extraída da capa de cada música.
+O tema escolhido é salvo em `~/.config/pedrada-player/config.json` (Linux) ou `%APPDATA%\pedrada-player\config.json` (Windows). A troca é aplicada na hora, sem fechar nem reconstruir a janela, e a cor de destaque continua sendo extraída da capa de cada música.
 
 ---
 
