@@ -47,14 +47,19 @@
 
 - 🎧 **Reprodução local** de MP3, M4A, WAV, OGG, FLAC e OPUS.
 - ⚡ **Troca de faixas com pré-carregamento** usando `pygame.mixer.music.queue`, reduzindo o silêncio entre músicas.
+- 📂 **Varredura recursiva** de pastas e subpastas, agrupando a biblioteca por diretório.
 - 🎨 **Interface moderna** em CustomTkinter, com capa em destaque e cor de acento extraída da própria arte.
 - 💿 **Leitura de metadados e capas** embutidas (ID3, Vorbis, MP4) com `mutagen`, além de capas locais (`cover.jpg`, `folder.jpg`, etc.).
+- 🔎 **Busca e filtro na playlist** por título, artista ou álbum, com tolerância a acentos e atualização ao digitar.
+- 🔀 **Modo aleatório e repetição** (desligada, tudo ou uma faixa), com histórico para voltar no aleatório.
 - 🟣 **Discord Rich Presence** com título, artista, álbum, capa, botão de origem e barra de progresso.
 - ☁️ **Capas no Discord** enviadas automaticamente para o Litterbox (72h) ou para um host público próprio.
-- 📊 **Estatísticas persistentes em SQLite**: tempo ouvido, músicas e artistas mais tocados, horários, dias da semana e histórico.
+- 📊 **Estatísticas persistentes em SQLite**: tempo ouvido, músicas, artistas, álbuns e gêneros mais tocados, horários, dias da semana e histórico.
 - 🔎 **Filtros de período** no painel: 7 dias, 30 dias ou todo o histórico.
+- 🎨 **Temas de interface**: Pedra, Meia-noite, Neon e Claro, com preferência salva.
 - ⌨️ **Atalhos de teclado**: `Espaço` para play/pause, `←` e `→` para faixa anterior/próxima.
 - 🖥️ **Modo de terminal** com relatório completo e saída em JSON.
+- 📦 **Empacotamento com PyInstaller** para gerar um executável único no Linux ou Windows.
 - 🔒 **Privacidade**: os arquivos de áudio e o histórico ficam somente na sua máquina. Apenas a capa JPEG é enviada para a internet, e somente para aparecer no Discord.
 
 ---
@@ -94,14 +99,52 @@ Na primeira execução, clique em **Selecionar pasta** e escolha a pasta com seu
 > python play.py "/caminho/para/suas/musicas"
 > ```
 
+### Gerar executável com PyInstaller
+
+O projeto inclui uma receita pronta (`pedrada-player.spec`) e scripts de build.
+
+**Linux:**
+
+```bash
+./build.sh
+# saída: dist/PedradaPlayer
+```
+
+**Windows:**
+
+```bat
+build.bat
+REM saída: dist\PedradaPlayer.exe
+```
+
+Ou manualmente, em qualquer sistema:
+
+```bash
+pip install -r requirements-build.txt
+pyinstaller --noconfirm --clean pedrada-player.spec
+```
+
+O executável é gerado em `dist/`. Ele já inclui Python, CustomTkinter, pygame, mutagen, Pillow e pypresence; não é necessário ter Python instalado na máquina de destino.
+
+> O executável é uma aplicação gráfica. O modo `--status` no terminal é pensado para uso a partir do código-fonte; no Windows empacotado não há console.
+
+### Testes
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+Os testes cobrem a leitura recursiva de pastas, a normalização da busca, a migração do banco de estatísticas e as agregações por álbum e gênero.
+
 ---
 
 ## 🎮 Como usar
 
 1. Abra o player com `python play.py`.
-2. Selecione a pasta da sua biblioteca.
+2. Selecione a pasta da sua biblioteca. Subpastas são lidas automaticamente.
 3. Escolha uma faixa na lista ou use os controles na parte inferior.
-4. Clique em **Status** para abrir o painel de estatísticas.
+4. Use a busca e o filtro acima da playlist para encontrar músicas.
+5. Clique em **Status** para abrir o painel de estatísticas.
 
 ### Controles
 
@@ -112,7 +155,35 @@ Na primeira execução, clique em **Selecionar pasta** e escolha a pasta com seu
 | Próxima faixa | `→` ou botão ⏭ |
 | Avançar / voltar | Arraste a barra de progresso |
 | Volume | Slider inferior |
+| Buscar | Campo de busca acima da playlist |
+| Filtrar | Menu **Tudo / Título / Artista / Álbum** |
+| Aleatório | Botão `⇄` (destacado quando ativo) |
+| Repetição | Botão `↻`: desligada → tudo → uma faixa (`↻¹`) |
+| Tema | Menu no canto superior direito |
 | Estatísticas | Botão **Status** |
+
+### Busca e filtros
+
+A busca ignora maiúsculas/minúsculas e acentos. Com o filtro em **Tudo**, ela procura em título, artista, álbum, gênero e nome do arquivo. Os filtros **Título**, **Artista** e **Álbum** restringem a busca a um campo específico. O botão **✕** limpa tudo.
+
+### Aleatório e repetição
+
+- **Aleatório** (`⇄`): escolhe a próxima faixa aleatoriamente, sem repetir a atual. O botão **⏮** volta pelo histórico de reprodução.
+- **Repetição** (`↻`): alterna entre **desligada**, **repetir tudo** e **repetir uma faixa** (`↻¹`). Com a repetição desligada, a playlist para ao chegar na última faixa.
+- As duas preferências ficam salvas para a próxima execução.
+
+### Temas
+
+O menu de temas no topo oferece quatro paletas:
+
+| Tema | Estilo |
+| --- | --- |
+| **Pedra** | Escuro com verde (padrão) |
+| **Meia-noite** | Escuro com azul |
+| **Neon** | Escuro com roxo |
+| **Claro** | Claro com verde |
+
+O tema escolhido é salvo em `~/.config/pedrada-player/config.json` (Linux) ou `%APPDATA%\pedrada-player\config.json` (Windows). A cor de destaque continua sendo extraída da capa de cada música.
 
 ---
 
@@ -125,12 +196,16 @@ O painel **Status** mostra:
 - tempo total ouvido, reproduções e faixas diferentes;
 - músicas mais ouvidas, com número de reproduções e tempo;
 - artistas mais ouvidos;
+- álbuns mais ouvidos;
+- gêneros mais ouvidos;
 - gráfico de horários do dia, com o horário de pico;
 - gráfico de dias da semana;
 - gráfico dos últimos dias;
 - histórico recente.
 
 O tempo é contado apenas enquanto o áudio realmente avança. Pausas, saltos na barra e tempo com o player fechado não entram na conta.
+
+> Álbuns e gêneros vêm das tags dos arquivos (`TALB`/`©alb` e `TCON`/`©gen`). Faixas sem essas tags aparecem apenas nas demais estatísticas.
 
 ### Pelo terminal
 
@@ -167,8 +242,10 @@ MÚSICAS MAIS OUVIDAS
 
 | Sistema | Caminho padrão |
 | --- | --- |
-| Linux | `~/.local/share/pedrada-player/stats.db` |
-| Windows | `%LOCALAPPDATA%\pedrada-player\stats.db` |
+| Linux (estatísticas) | `~/.local/share/pedrada-player/stats.db` |
+| Windows (estatísticas) | `%LOCALAPPDATA%\pedrada-player\stats.db` |
+| Linux (preferências) | `~/.config/pedrada-player/config.json` |
+| Windows (preferências) | `%APPDATA%\pedrada-player\config.json` |
 
 Para usar outro local, defina:
 
@@ -227,7 +304,13 @@ DISCORD_CLIENT_ID = "seu_client_id_aqui"
 ```text
 pedrada-player/
 ├── play.py                    # aplicação completa (UI, player, RPC e estatísticas)
-├── requirements.txt
+├── requirements.txt           # dependências de execução
+├── requirements-build.txt     # dependências de empacotamento
+├── pedrada-player.spec        # receita do PyInstaller
+├── build.sh                   # build no Linux
+├── build.bat                  # build no Windows
+├── tests/
+│   └── test_core.py           # testes sem interface
 ├── README.md
 ├── LICENSE
 └── docs/
@@ -239,9 +322,9 @@ pedrada-player/
 
 O projeto foi mantido em um único arquivo para ser fácil de executar, estudar e adaptar. Internamente ele é dividido em:
 
-- **`PedradaPlayer`** — interface, playlist e controle de reprodução;
-- **`ListeningStats`** — persistência e agregação das estatísticas em SQLite;
-- **`StatsWindow`** — painel visual de status;
+- **`PedradaPlayer`** — interface, busca/filtro, playlist, aleatório/repetição e controle de reprodução;
+- **`ListeningStats`** — persistência e agregação das estatísticas em SQLite (com migração automática do banco);
+- **`StatsWindow`** — painel visual de status, incluindo álbuns e gêneros;
 - **`DiscordRPC`** — thread de conexão e atualização do Rich Presence;
 - **`CoverUploader`** — upload assíncrono das capas para URL pública.
 
@@ -253,11 +336,18 @@ O projeto foi mantido em um único arquivo para ser fácil de executar, estudar 
 - [x] Discord Rich Presence
 - [x] Estatísticas de audição em SQLite
 - [x] Relatório de status no terminal e em JSON
-- [ ] Busca e filtro na playlist
-- [ ] Modo aleatório e repetição
-- [ ] Estatísticas por álbum e por gênero
-- [ ] Empacotamento com PyInstaller
-- [ ] Temas de interface
+- [x] Busca e filtro na playlist
+- [x] Modo aleatório e repetição
+- [x] Estatísticas por álbum e por gênero
+- [x] Empacotamento com PyInstaller
+- [x] Temas de interface
+
+### Próximos passos
+
+- [ ] Estatísticas por ano e por década
+- [ ] Exportar histórico em CSV
+- [ ] Suporte a múltiplas pastas na mesma biblioteca
+- [ ] Integração contínua para gerar builds de Linux e Windows
 
 ---
 

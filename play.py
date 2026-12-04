@@ -30,11 +30,14 @@ import hashlib
 import json
 import os
 import queue
+import random
 import re
 import sqlite3
+import sys
 import threading
 import time
 import tkinter as tk
+import unicodedata
 import urllib.parse
 import uuid
 from dataclasses import dataclass
@@ -88,6 +91,47 @@ else:
     ) / "pedrada-player"
 STATS_DB = Path(os.getenv("PEDRADA_STATS_DB", _default_data_dir / "stats.db"))
 
+APP_VERSION = "2.0.0"
+FONT = "Segoe UI"
+MUSIC_END_EVENT = pygame.USEREVENT + 17
+AUDIO_EXTENSIONS = {".mp3", ".m4a", ".wav", ".ogg", ".flac", ".opus"}
+
+# Paletas de interface. As chaves minúsculas são aplicadas nos globais abaixo
+# por apply_theme(), então todo o resto do arquivo continua usando os mesmos
+# nomes de cor de antes.
+THEMES: dict[str, dict[str, str]] = {
+    "Pedra": {
+        "bg": "#0e1116", "panel": "#161a21", "hover": "#20262f",
+        "accent": "#1db954", "accent_dark": "#17a347",
+        "text": "#e8eaed", "muted": "#8a919c",
+        "track": "#2a313b", "scroll": "#2a313b", "scroll_hover": "#3a424e",
+        "row_active": "#1d2a22", "on_accent": "#06130a", "dot_off": "#6b7280",
+    },
+    "Meia-noite": {
+        "bg": "#0b1020", "panel": "#141b2e", "hover": "#1e2942",
+        "accent": "#4f8cff", "accent_dark": "#3a6fd8",
+        "text": "#e6ecff", "muted": "#8b97b8",
+        "track": "#253252", "scroll": "#253252", "scroll_hover": "#33446b",
+        "row_active": "#17294a", "on_accent": "#07101f", "dot_off": "#64748b",
+    },
+    "Neon": {
+        "bg": "#120a1f", "panel": "#1c1030", "hover": "#2a1846",
+        "accent": "#b45cff", "accent_dark": "#9340e0",
+        "text": "#f2e9ff", "muted": "#a08cb8",
+        "track": "#33204f", "scroll": "#33204f", "scroll_hover": "#4a2f6e",
+        "row_active": "#2b1547", "on_accent": "#120a1f", "dot_off": "#7c6a8f",
+    },
+    "Claro": {
+        "bg": "#eef1f5", "panel": "#ffffff", "hover": "#e3e8ef",
+        "accent": "#0f9d58", "accent_dark": "#0b7c45",
+        "text": "#1a1f26", "muted": "#5f6b7a",
+        "track": "#d7dee8", "scroll": "#d7dee8", "scroll_hover": "#b9c4d2",
+        "row_active": "#dff3e7", "on_accent": "#04120a", "dot_off": "#9aa5b1",
+    },
+}
+DEFAULT_THEME = "Pedra"
+LIGHT_THEMES = {"Claro"}
+
 BG = "#0e1116"
 PANEL = "#161a21"
 HOVER = "#20262f"
@@ -95,9 +139,88 @@ ACCENT = "#1db954"
 ACCENT_DARK = "#17a347"
 TEXT = "#e8eaed"
 MUTED = "#8a919c"
-FONT = "Segoe UI"
-MUSIC_END_EVENT = pygame.USEREVENT + 17
-AUDIO_EXTENSIONS = {".mp3", ".m4a", ".wav", ".ogg", ".flac", ".opus"}
+TRACK = "#2a313b"
+SCROLL = "#2a313b"
+SCROLL_HOVER = "#3a424e"
+ROW_ACTIVE = "#1d2a22"
+ON_ACCENT = "#06130a"
+DOT_OFF = "#6b7280"
+
+
+def apply_theme(name: str) -> str:
+    """Aplica uma paleta nos globais e devolve o nome efetivamente usado."""
+    global BG, PANEL, HOVER, ACCENT, ACCENT_DARK, TEXT, MUTED
+    global TRACK, SCROLL, SCROLL_HOVER, ROW_ACTIVE, ON_ACCENT, DOT_OFF
+    chosen = name if name in THEMES else DEFAULT_THEME
+    palette = THEMES[chosen]
+    BG = palette["bg"]
+    PANEL = palette["panel"]
+    HOVER = palette["hover"]
+    ACCENT = palette["accent"]
+    ACCENT_DARK = palette["accent_dark"]
+    TEXT = palette["text"]
+    MUTED = palette["muted"]
+    TRACK = palette["track"]
+    SCROLL = palette["scroll"]
+    SCROLL_HOVER = palette["scroll_hover"]
+    ROW_ACTIVE = palette["row_active"]
+    ON_ACCENT = palette["on_accent"]
+    DOT_OFF = palette["dot_off"]
+    return chosen
+
+
+def _config_path() -> Path:
+    if os.name == "nt":
+        base = Path(os.getenv("APPDATA", Path.home()))
+    else:
+        base = Path(os.getenv("XDG_CONFIG_HOME", Path.home() / ".config"))
+    return base / "pedrada-player" / "config.json"
+
+
+CONFIG_PATH = _config_path()
+
+
+def app_directory() -> Path:
+    """Pasta do script ou do executável, inclusive quando congelado."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def load_config() -> dict[str, Any]:
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as file:
+            data = json.load(file)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_config(config: dict[str, Any]) -> None:
+    try:
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        temporary = CONFIG_PATH.with_suffix(".tmp")
+        with open(temporary, "w", encoding="utf-8") as file:
+            json.dump(config, file, ensure_ascii=False, indent=2)
+        temporary.replace(CONFIG_PATH)
+    except OSError:
+        pass
+
+
+def normalize_text(text: str) -> str:
+    """Minúsculas e sem acentos, para busca tolerante a digitação."""
+    decomposed = unicodedata.normalize("NFKD", text.casefold())
+    return "".join(char for char in decomposed if not unicodedata.combining(char))
+
+
+def readable_text(color: str) -> str:
+    """Escolhe texto claro ou escuro para ficar legível sobre a cor de acento."""
+    try:
+        red, green, blue = (int(color[index:index + 2], 16) / 255 for index in (1, 3, 5))
+    except (ValueError, IndexError):
+        return ON_ACCENT
+    luminance = 0.2126 * red + 0.7152 * green + 0.0722 * blue
+    return "#0b0b0b" if luminance > 0.55 else "#ffffff"
 
 
 @dataclass(slots=True)
@@ -107,6 +230,7 @@ class Track:
     title: str
     artist: str
     album: str
+    genre: str
     duration: float
     cover: Image.Image | None
     source_url: str | None
@@ -319,6 +443,7 @@ def read_track(path: Path) -> Track:
     title = _tag_text(tags, "TIT2", "title", "©nam") or fallback_title
     artist = _tag_text(tags, "TPE1", "artist", "©ART", "aART") or fallback_artist
     album = _tag_text(tags, "TALB", "album", "©alb")
+    genre = _tag_text(tags, "TCON", "genre", "©gen")
     duration = float(getattr(getattr(audio, "info", None), "length", 0.0) or 0.0)
     cover = extract_embedded_cover(audio) or find_sidecar_cover(path)
     return Track(
@@ -327,6 +452,7 @@ def read_track(path: Path) -> Track:
         title=title,
         artist=artist,
         album=album,
+        genre=genre,
         duration=duration,
         cover=cover,
         source_url=extract_source_url(tags),
@@ -334,15 +460,24 @@ def read_track(path: Path) -> Track:
     )
 
 
-def scan_folder(folder: str) -> list[Track]:
-    tracks = [
-        read_track(path)
-        for path in Path(folder).iterdir()
-        if path.is_file() and path.suffix.lower() in AUDIO_EXTENSIONS
-    ]
+def scan_folder(folder: str, recursive: bool = True) -> list[Track]:
+    """Lê a pasta (e subpastas) agrupando as faixas por diretório."""
+    root = Path(folder)
+    candidates = root.rglob("*") if recursive else root.iterdir()
+    tracks: list[Track] = []
+    for path in candidates:
+        try:
+            relative = path.relative_to(root)
+        except ValueError:
+            relative = Path(path.name)
+        if any(part.startswith(".") for part in relative.parts):
+            continue
+        if path.is_file() and path.suffix.lower() in AUDIO_EXTENSIONS:
+            tracks.append(read_track(path))
     return sorted(
         tracks,
         key=lambda track: (
+            str(track.path.parent).lower(),
             track.number is None,
             track.number if track.number is not None else 10_000,
             track.path.name.lower(),
@@ -374,7 +509,9 @@ def dominant_color(image: Image.Image | None) -> str:
         small = image.copy()
         small.thumbnail((32, 32), Image.Resampling.LANCZOS)
         best, best_score = None, -1.0
-        for red, green, blue in small.convert("RGB").getdata():
+        pixels = small.convert("RGB").tobytes()
+        for index in range(0, len(pixels), 3):
+            red, green, blue = pixels[index], pixels[index + 1], pixels[index + 2]
             hue, saturation, value = colorsys.rgb_to_hsv(red / 255, green / 255, blue / 255)
             score = saturation * value
             if score > best_score:
@@ -531,6 +668,7 @@ class ListeningStats:
                 title TEXT NOT NULL,
                 artist TEXT NOT NULL,
                 album TEXT NOT NULL,
+                genre TEXT NOT NULL DEFAULT '',
                 started_at REAL NOT NULL,
                 ended_at REAL,
                 listened_seconds REAL NOT NULL DEFAULT 0,
@@ -542,6 +680,12 @@ class ListeningStats:
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_plays_started ON plays(started_at)"
         )
+        # Bancos criados antes da versão 2.0 não têm a coluna de gênero.
+        columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(plays)")}
+        if "genre" not in columns:
+            self._conn.execute(
+                "ALTER TABLE plays ADD COLUMN genre TEXT NOT NULL DEFAULT ''"
+            )
         # Se o programa foi fechado à força, encerra sessões antigas para não
         # deixá-las eternamente "em andamento".
         self._conn.execute(
@@ -557,13 +701,15 @@ class ListeningStats:
     def start_track(self, track: Track) -> None:
         self.finish()
         cursor = self._conn.execute(
-            "INSERT INTO plays (track_path, title, artist, album, started_at, "
-            "listened_seconds, track_duration) VALUES (?, ?, ?, ?, ?, 0, ?)",
+            "INSERT INTO plays (track_path, title, artist, album, genre, "
+            "started_at, listened_seconds, track_duration) "
+            "VALUES (?, ?, ?, ?, ?, ?, 0, ?)",
             (
                 str(track.path),
                 track.display_title,
                 track.display_artist,
                 track.album or "",
+                track.genre or "",
                 time.time(),
                 max(0.0, track.duration),
             ),
@@ -617,8 +763,12 @@ class ListeningStats:
             ).timestamp()
         else:
             cutoff = None
-        where = "WHERE started_at >= ?" if cutoff is not None else ""
+        clauses = ["started_at >= ?"] if cutoff is not None else []
+        where = "WHERE " + " AND ".join(clauses) if clauses else ""
         params: tuple[Any, ...] = (cutoff,) if cutoff is not None else ()
+
+        def where_with(extra: str) -> str:
+            return "WHERE " + " AND ".join(clauses + [extra])
 
         total = self._conn.execute(
             "SELECT COUNT(*) AS plays, COALESCE(SUM(listened_seconds), 0) AS seconds, "
@@ -656,6 +806,34 @@ class ListeningStats:
             for row in self._conn.execute(
                 "SELECT artist, COUNT(*) AS plays, SUM(listened_seconds) AS seconds "
                 "FROM plays " + where + " GROUP BY artist "
+                "ORDER BY seconds DESC, plays DESC LIMIT 8",
+                params,
+            )
+        ]
+
+        top_albums = [
+            {
+                "album": row["album"],
+                "plays": int(row["plays"]),
+                "seconds": float(row["seconds"] or 0),
+            }
+            for row in self._conn.execute(
+                "SELECT album, COUNT(*) AS plays, SUM(listened_seconds) AS seconds "
+                "FROM plays " + where_with("album <> ''") + " GROUP BY album "
+                "ORDER BY seconds DESC, plays DESC LIMIT 8",
+                params,
+            )
+        ]
+
+        top_genres = [
+            {
+                "genre": row["genre"],
+                "plays": int(row["plays"]),
+                "seconds": float(row["seconds"] or 0),
+            }
+            for row in self._conn.execute(
+                "SELECT genre, COUNT(*) AS plays, SUM(listened_seconds) AS seconds "
+                "FROM plays " + where_with("genre <> ''") + " GROUP BY genre "
                 "ORDER BY seconds DESC, plays DESC LIMIT 8",
                 params,
             )
@@ -748,6 +926,8 @@ class ListeningStats:
             "last_at": float(total["last_at"]) if total["last_at"] else None,
             "top_tracks": top_tracks,
             "top_artists": top_artists,
+            "top_albums": top_albums,
+            "top_genres": top_genres,
             "hours": hours,
             "weekdays": weekdays,
             "daily": daily,
@@ -802,8 +982,8 @@ class StatsWindow(ctk.CTkToplevel):
 
         self.body = ctk.CTkScrollableFrame(
             self, fg_color="transparent",
-            scrollbar_button_color="#2a313b",
-            scrollbar_button_hover_color="#3a424e",
+            scrollbar_button_color=SCROLL,
+            scrollbar_button_hover_color=SCROLL_HOVER,
         )
         self.body.pack(fill="both", expand=True, padx=14, pady=(0, 14))
         self._render()
@@ -839,6 +1019,8 @@ class StatsWindow(ctk.CTkToplevel):
         self._cards(data)
         self._tracks_section(data)
         self._artists_section(data)
+        self._albums_section(data)
+        self._genres_section(data)
         self._hours_section(data)
         self._weekday_section(data)
         self._daily_section(data)
@@ -909,7 +1091,7 @@ class StatsWindow(ctk.CTkToplevel):
                 font=(FONT, 10), anchor="w",
             ).pack(fill="x")
             bar = ctk.CTkProgressBar(
-                frame, height=5, corner_radius=3, fg_color="#2a313b",
+                frame, height=5, corner_radius=3, fg_color=TRACK,
                 progress_color=self.player.accent,
             )
             bar.pack(fill="x", pady=(2, 2))
@@ -932,11 +1114,47 @@ class StatsWindow(ctk.CTkToplevel):
                 text_color=MUTED, font=(FONT, 10),
             ).pack(side="right")
             bar = ctk.CTkProgressBar(
-                frame, height=5, corner_radius=3, fg_color="#2a313b",
+                frame, height=5, corner_radius=3, fg_color=TRACK,
                 progress_color=self.player.accent,
             )
             bar.pack(fill="x", pady=(2, 2))
             bar.set(item["seconds"] / maximum)
+
+    def _ranked_section(
+        self, title: str, items: list[dict[str, Any]], key: str,
+    ) -> None:
+        frame = self._section(title)
+        if not items:
+            ctk.CTkLabel(
+                frame, text="Ainda sem dados para este período.",
+                text_color=MUTED, font=(FONT, 10), anchor="w",
+            ).pack(fill="x", pady=(6, 0))
+            return
+        maximum = max((item["seconds"] for item in items), default=0) or 1
+        for item in items:
+            line = ctk.CTkFrame(frame, fg_color="transparent")
+            line.pack(fill="x", pady=(5, 0))
+            ctk.CTkLabel(
+                line, text=item[key], text_color=TEXT,
+                font=(FONT, 12), anchor="w",
+            ).pack(side="left")
+            ctk.CTkLabel(
+                line,
+                text=f"{item['plays']}× · {format_duration_long(item['seconds'])}",
+                text_color=MUTED, font=(FONT, 10),
+            ).pack(side="right")
+            bar = ctk.CTkProgressBar(
+                frame, height=5, corner_radius=3, fg_color=TRACK,
+                progress_color=self.player.accent,
+            )
+            bar.pack(fill="x", pady=(2, 2))
+            bar.set(item["seconds"] / maximum)
+
+    def _albums_section(self, data: dict[str, Any]) -> None:
+        self._ranked_section("Álbuns mais ouvidos", data["top_albums"], "album")
+
+    def _genres_section(self, data: dict[str, Any]) -> None:
+        self._ranked_section("Gêneros mais ouvidos", data["top_genres"], "genre")
 
     def _hours_section(self, data: dict[str, Any]) -> None:
         peak = data["peak_hour"]
@@ -1029,11 +1247,13 @@ class StatsWindow(ctk.CTkToplevel):
 
 
 class PedradaPlayer:
-    def __init__(self, root: ctk.CTk) -> None:
+    def __init__(self, root: ctk.CTk, config: dict[str, Any] | None = None) -> None:
         self.root = root
-        self.root.title("Pedrada Player")
-        self.root.geometry("500x760")
-        self.root.minsize(410, 620)
+        self.config = dict(config or {})
+        self.theme_name = apply_theme(str(self.config.get("theme", DEFAULT_THEME)))
+        self.root.title(f"Pedrada Player {APP_VERSION}")
+        self.root.geometry("520x820")
+        self.root.minsize(430, 680)
         self.root.configure(fg_color=BG)
 
         # Buffer pequeno reduz a latência de iniciar e trocar músicas.
@@ -1044,7 +1264,8 @@ class PedradaPlayer:
         if not pygame.display.get_init():
             pygame.display.init()
         pygame.mixer.init()
-        pygame.mixer.music.set_volume(0.80)
+        self.initial_volume = max(0, min(100, int(self.config.get("volume", 80))))
+        pygame.mixer.music.set_volume(self.initial_volume / 100)
         pygame.mixer.music.set_endevent(MUSIC_END_EVENT)
 
         self.tracks: list[Track] = []
@@ -1056,8 +1277,19 @@ class PedradaPlayer:
         self.position_anchor = time.monotonic()
         self.seek_after_id: str | None = None
         self.cover_photo: ctk.CTkImage | None = None
-        self.row_buttons: list[ctk.CTkButton] = []
+        self.row_buttons: dict[int, ctk.CTkButton] = {}
         self.accent = ACCENT
+        self.folder = ""
+        self.filter_field = "Tudo"
+        self.visible_indices: list[int] = []
+        self._filter_after_id: str | None = None
+        self.search_var = tk.StringVar()
+        self.filter_var = tk.StringVar(value="Tudo")
+        self.theme_var = tk.StringVar(value=self.theme_name)
+        self.shuffle = bool(self.config.get("shuffle", False))
+        saved_repeat = str(self.config.get("repeat", "off"))
+        self.repeat_mode = saved_repeat if saved_repeat in {"off", "all", "one"} else "off"
+        self.play_history: list[int] = []
         self.rpc_queue: queue.Queue[tuple[bool, str]] = queue.Queue()
         self.cover_ready_queue: queue.Queue[str] = queue.Queue()
         self.cover_uploader = CoverUploader(self.cover_ready_queue.put)
@@ -1066,13 +1298,15 @@ class PedradaPlayer:
         self.stats_flush_at = time.monotonic() + 15
         self.stats_window: StatsWindow | None = None
 
+        self.search_var.trace_add("write", lambda *_args: self._schedule_filter())
         self._build_ui()
         self.rpc = DiscordRPC(DISCORD_CLIENT_ID, self._rpc_status)
         self._tick()
 
     # ---------- Interface ----------
     def _build_ui(self) -> None:
-        ctk.set_appearance_mode("dark")
+        ctk.set_appearance_mode("light" if self.theme_name in LIGHT_THEMES else "dark")
+        self.root.configure(fg_color=BG)
         header = ctk.CTkFrame(self.root, fg_color="transparent")
         header.pack(fill="x", padx=18, pady=(16, 4))
 
@@ -1088,15 +1322,53 @@ class PedradaPlayer:
             corner_radius=12, height=38, font=(FONT, 12, "bold"),
         ).pack(side="left", padx=(8, 0))
 
-        rpc_frame = ctk.CTkFrame(header, fg_color="transparent")
+        self.theme_menu = ctk.CTkOptionMenu(
+            header, values=list(THEMES), variable=self.theme_var,
+            command=self._change_theme, width=112, height=38,
+            fg_color=PANEL, button_color=PANEL, button_hover_color=HOVER,
+            text_color=TEXT, dropdown_fg_color=PANEL, dropdown_hover_color=HOVER,
+            dropdown_text_color=TEXT, font=(FONT, 11),
+        )
+        self.theme_menu.pack(side="right")
+
+        info_row = ctk.CTkFrame(self.root, fg_color="transparent")
+        info_row.pack(fill="x", padx=18, pady=(0, 7))
+        self.folder_label = ctk.CTkLabel(
+            info_row, text="Nenhuma pasta selecionada", text_color=MUTED,
+            font=(FONT, 11), anchor="w",
+        )
+        self.folder_label.pack(side="left", fill="x", expand=True)
+
+        rpc_frame = ctk.CTkFrame(info_row, fg_color="transparent")
         rpc_frame.pack(side="right")
-        self.rpc_dot = ctk.CTkLabel(rpc_frame, text="●", text_color="#6b7280", font=(FONT, 14))
+        self.rpc_dot = ctk.CTkLabel(rpc_frame, text="●", text_color=DOT_OFF, font=(FONT, 14))
         self.rpc_dot.pack(side="left", padx=(0, 5))
         self.rpc_label = ctk.CTkLabel(rpc_frame, text="Conectando RPC", text_color=MUTED, font=(FONT, 10))
         self.rpc_label.pack(side="left")
 
-        self.folder_label = ctk.CTkLabel(self.root, text="Nenhuma pasta selecionada", text_color=MUTED, font=(FONT, 11), anchor="w")
-        self.folder_label.pack(fill="x", padx=18, pady=(0, 7))
+        search_row = ctk.CTkFrame(self.root, fg_color="transparent")
+        search_row.pack(fill="x", padx=18, pady=(0, 7))
+        self.search_entry = ctk.CTkEntry(
+            search_row, textvariable=self.search_var, height=36,
+            placeholder_text="Buscar título, artista ou álbum",
+            fg_color=PANEL, border_color=TRACK, text_color=TEXT,
+            placeholder_text_color=MUTED, font=(FONT, 11),
+        )
+        self.search_entry.pack(side="left", fill="x", expand=True)
+        self.filter_menu = ctk.CTkOptionMenu(
+            search_row, values=["Tudo", "Título", "Artista", "Álbum"],
+            variable=self.filter_var, command=self._change_filter,
+            width=94, height=36, fg_color=PANEL, button_color=PANEL,
+            button_hover_color=HOVER, text_color=TEXT,
+            dropdown_fg_color=PANEL, dropdown_hover_color=HOVER,
+            dropdown_text_color=TEXT, font=(FONT, 10),
+        )
+        self.filter_menu.pack(side="left", padx=(6, 0))
+        ctk.CTkButton(
+            search_row, text="✕", width=36, height=36, command=self._clear_filter,
+            fg_color=PANEL, hover_color=HOVER, text_color=TEXT,
+            corner_radius=10, font=(FONT, 12),
+        ).pack(side="left", padx=(6, 0))
 
         self.cover_frame = ctk.CTkFrame(self.root, fg_color=PANEL, corner_radius=24, width=310, height=310)
         self.cover_frame.pack(pady=5)
@@ -1116,7 +1388,7 @@ class PedradaPlayer:
         progress_frame.pack(fill="x", padx=26, pady=(10, 0))
         self.progress = ctk.CTkSlider(
             progress_frame, from_=0, to=1, height=14, command=self._seek,
-            progress_color=ACCENT, button_color=ACCENT, button_hover_color=ACCENT_DARK, fg_color="#2a313b",
+            progress_color=ACCENT, button_color=ACCENT, button_hover_color=ACCENT_DARK, fg_color=TRACK,
         )
         self.progress.pack(fill="x")
 
@@ -1124,38 +1396,65 @@ class PedradaPlayer:
         time_frame.pack(fill="x", padx=28, pady=(2, 0))
         self.time_label = ctk.CTkLabel(time_frame, text="0:00 / 0:00", text_color=MUTED, font=(FONT, 10))
         self.time_label.pack(side="left")
-        self.vol_label = ctk.CTkLabel(time_frame, text="Vol 80%", text_color=MUTED, font=(FONT, 10))
+        self.vol_label = ctk.CTkLabel(time_frame, text=f"Vol {self.initial_volume}%", text_color=MUTED, font=(FONT, 10))
         self.vol_label.pack(side="right")
 
         controls = ctk.CTkFrame(self.root, fg_color="transparent")
         controls.pack(pady=(7, 3))
-        self._control_button(controls, "⏮", 46, self.prev).pack(side="left", padx=10)
+        self.shuffle_btn = self._control_button(controls, "⇄", 40, self.toggle_shuffle)
+        self.shuffle_btn.pack(side="left", padx=(0, 2))
+        self._control_button(controls, "⏮", 44, self.prev).pack(side="left", padx=6)
         self.play_btn = ctk.CTkButton(
             controls, text="▶", width=64, height=64, corner_radius=32, command=self.toggle_play,
-            fg_color=ACCENT, hover_color=ACCENT_DARK, text_color="#06130a", font=(FONT, 24, "bold"),
+            fg_color=ACCENT, hover_color=ACCENT_DARK, text_color=ON_ACCENT, font=(FONT, 24, "bold"),
         )
-        self.play_btn.pack(side="left", padx=10)
-        self._control_button(controls, "⏭", 46, self.next).pack(side="left", padx=10)
+        self.play_btn.pack(side="left", padx=8)
+        self._control_button(controls, "⏭", 44, self.next).pack(side="left", padx=6)
+        self.repeat_btn = self._control_button(controls, "↻", 40, self.cycle_repeat)
+        self.repeat_btn.pack(side="left", padx=(2, 0))
 
         volume_frame = ctk.CTkFrame(self.root, fg_color="transparent")
         volume_frame.pack(fill="x", padx=65, pady=(2, 7))
         self.volume = ctk.CTkSlider(
             volume_frame, from_=0, to=100, number_of_steps=100, height=12, command=self._volume,
-            progress_color=ACCENT, button_color=ACCENT, button_hover_color=ACCENT_DARK, fg_color="#2a313b",
+            progress_color=ACCENT, button_color=ACCENT, button_hover_color=ACCENT_DARK, fg_color=TRACK,
         )
-        self.volume.set(80)
+        self.volume.set(self.initial_volume)
         self.volume.pack(fill="x")
 
         self.playlist = ctk.CTkScrollableFrame(
             self.root, fg_color=PANEL, corner_radius=16,
-            scrollbar_button_color="#2a313b", scrollbar_button_hover_color="#3a424e",
+            scrollbar_button_color=SCROLL, scrollbar_button_hover_color=SCROLL_HOVER,
         )
         self.playlist.pack(fill="both", expand=True, padx=18, pady=(4, 16))
 
-        self.root.bind("<space>", lambda _event: self.toggle_play())
-        self.root.bind("<Right>", lambda _event: self.next())
-        self.root.bind("<Left>", lambda _event: self.prev())
+        self.root.bind("<space>", self._key_space)
+        self.root.bind("<Right>", self._key_next)
+        self.root.bind("<Left>", self._key_prev)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._update_mode_buttons()
+        self._update_play_button()
+
+    @staticmethod
+    def _is_text_input(event: Any) -> bool:
+        try:
+            return isinstance(event.widget, (tk.Entry, tk.Text)) or event.widget.winfo_class() in {
+                "Entry", "TEntry", "Text",
+            }
+        except Exception:
+            return False
+
+    def _key_space(self, event: Any) -> None:
+        if not self._is_text_input(event):
+            self.toggle_play()
+
+    def _key_next(self, event: Any) -> None:
+        if not self._is_text_input(event):
+            self.next()
+
+    def _key_prev(self, event: Any) -> None:
+        if not self._is_text_input(event):
+            self.prev()
 
     @staticmethod
     def _control_button(parent: Any, text: str, size: int, command: Any) -> ctk.CTkButton:
@@ -1172,32 +1471,103 @@ class PedradaPlayer:
             self.load_folder(folder)
 
     def load_folder(self, folder: str) -> None:
+        self.folder = folder
         self.tracks = scan_folder(folder)
         if not self.tracks:
             from tkinter import messagebox
             messagebox.showwarning("Sem músicas", "Nenhum arquivo de áudio compatível foi encontrado.")
             return
+        self.search_var.set("")
+        self.filter_var.set("Tudo")
+        self.filter_field = "Tudo"
+        self.play_history.clear()
+        self.folder_label.configure(text=f"{folder} · {len(self.tracks)} faixas")
+        self._render_playlist()
+        self.play_track(0)
+
+    def _schedule_filter(self) -> None:
+        if not hasattr(self, "playlist"):
+            return
+        if self._filter_after_id is not None:
+            try:
+                self.root.after_cancel(self._filter_after_id)
+            except Exception:
+                pass
+        self._filter_after_id = self.root.after(120, self._render_playlist)
+
+    def _change_filter(self, value: str) -> None:
+        self.filter_field = value
+        self._render_playlist()
+
+    def _clear_filter(self) -> None:
+        self.search_var.set("")
+        self.filter_var.set("Tudo")
+        self.filter_field = "Tudo"
+        self._render_playlist()
+
+    @staticmethod
+    def _track_matches(track: Track, query: str, field: str) -> bool:
+        if not query:
+            return True
+        if field == "Título":
+            haystack = track.display_title
+        elif field == "Artista":
+            haystack = track.display_artist
+        elif field == "Álbum":
+            haystack = track.album
+        else:
+            haystack = " ".join(
+                (track.display_title, track.display_artist, track.album, track.genre, track.path.name)
+            )
+        return query in normalize_text(haystack)
+
+    def _render_playlist(self) -> None:
+        if not hasattr(self, "playlist"):
+            return
+        self._filter_after_id = None
         for widget in self.playlist.winfo_children():
             widget.destroy()
         self.row_buttons.clear()
+        query = normalize_text(self.search_var.get().strip())
+        field = self.filter_var.get()
+        self.visible_indices = []
         for index, track in enumerate(self.tracks):
+            if not self._track_matches(track, query, field):
+                continue
+            self.visible_indices.append(index)
             prefix = f"{track.number:02d} · " if track.number is not None else ""
             label = prefix + track.display_title
             if track.artist:
                 label += f"   —   {track.artist}"
             button = ctk.CTkButton(
-                self.playlist, text=label, anchor="w", height=39, command=lambda i=index: self.play_track(i),
-                fg_color="transparent", hover_color=HOVER, text_color=TEXT, corner_radius=10, font=(FONT, 12),
+                self.playlist, text=label, anchor="w", height=39,
+                command=lambda i=index: self.play_track(i),
+                fg_color="transparent", hover_color=HOVER, text_color=TEXT,
+                corner_radius=10, font=(FONT, 12),
             )
             button.pack(fill="x", padx=4, pady=1)
-            self.row_buttons.append(button)
-        self.folder_label.configure(text=folder)
-        self.play_track(0)
+            self.row_buttons[index] = button
+        if not self.visible_indices:
+            ctk.CTkLabel(
+                self.playlist, text="Nenhuma faixa encontrada.",
+                text_color=MUTED, font=(FONT, 12),
+            ).pack(pady=30)
+        self._highlight_playlist()
+
+    def _highlight_playlist(self) -> None:
+        for index, button in self.row_buttons.items():
+            button.configure(
+                fg_color=ROW_ACTIVE if index == self.current else "transparent",
+                text_color=self.accent if index == self.current else TEXT,
+            )
+
 
     # ---------- Reprodução ----------
-    def play_track(self, index: int) -> None:
+    def play_track(self, index: int, remember: bool = True) -> None:
         if not 0 <= index < len(self.tracks):
             return
+        if remember and 0 <= self.current < len(self.tracks) and self.current != index:
+            self._remember_track(self.current)
         self._finish_stats_session()
         try:
             # Desabilita o evento durante stop para não confundir troca manual
@@ -1223,7 +1593,90 @@ class PedradaPlayer:
         self._begin_stats_session(index)
         self._queue_next_track()
         self._refresh_track_ui()
+        self._update_play_button()
         self._update_rpc()
+
+    def _remember_track(self, index: int) -> None:
+        if index < 0:
+            return
+        self.play_history.append(index)
+        if len(self.play_history) > 200:
+            del self.play_history[:-200]
+
+    # ---------- Aleatório e repetição ----------
+    def _pick_next(self, natural: bool) -> int | None:
+        if not self.tracks or self.current < 0:
+            return None
+        if natural and self.repeat_mode == "one":
+            return self.current
+        if self.shuffle:
+            if len(self.tracks) == 1:
+                return 0
+            choices = [index for index in range(len(self.tracks)) if index != self.current]
+            return random.choice(choices)
+        if self.current + 1 < len(self.tracks):
+            return self.current + 1
+        if self.repeat_mode == "all" or not natural:
+            return 0
+        return None
+
+    def toggle_shuffle(self) -> None:
+        self.shuffle = not self.shuffle
+        self._update_mode_buttons()
+        self._requeue_next()
+        self._save_preferences()
+
+    def cycle_repeat(self) -> None:
+        order = ("off", "all", "one")
+        self.repeat_mode = order[(order.index(self.repeat_mode) + 1) % len(order)]
+        self._update_mode_buttons()
+        self._requeue_next()
+        self._save_preferences()
+
+    def _update_mode_buttons(self) -> None:
+        if hasattr(self, "shuffle_btn"):
+            self.shuffle_btn.configure(
+                text_color=ACCENT if self.shuffle else MUTED,
+                fg_color=ROW_ACTIVE if self.shuffle else "transparent",
+            )
+        if hasattr(self, "repeat_btn"):
+            labels = {"off": "↻", "all": "↻", "one": "↻¹"}
+            self.repeat_btn.configure(
+                text=labels[self.repeat_mode],
+                text_color=ACCENT if self.repeat_mode != "off" else MUTED,
+                fg_color=ROW_ACTIVE if self.repeat_mode != "off" else "transparent",
+            )
+
+    def _requeue_next(self) -> None:
+        """Recalcula a próxima faixa quando aleatório/repetição mudam."""
+        if not self.tracks or self.current < 0:
+            return
+        previous = self.queued_index
+        next_index = self._pick_next(natural=True)
+        if next_index is None:
+            # O SDL_mixer não tem "desenfileirar": reinicia a faixa atual para
+            # limpar uma fila antiga e respeitar o fim da playlist.
+            if previous is not None:
+                position = self.current_position()
+                duration = self.tracks[self.current].duration
+                position = min(position, max(0.0, duration - 0.25))
+                try:
+                    pygame.mixer.music.play(start=position)
+                    if self.paused:
+                        pygame.mixer.music.pause()
+                except pygame.error:
+                    pass
+                self.position = position
+                self.position_anchor = time.monotonic()
+                self.stats_last_position = position
+            self.queued_index = None
+            return
+        self.cover_uploader.request(self.tracks[next_index].rpc_cover_name)
+        try:
+            pygame.mixer.music.queue(str(self.tracks[next_index].path))
+            self.queued_index = next_index
+        except pygame.error:
+            self.queued_index = None
 
     # ---------- Estatísticas ----------
     def show_status(self) -> None:
@@ -1253,7 +1706,10 @@ class PedradaPlayer:
         """Pré-carrega a próxima música: o SDL_mixer muda sem o atraso do load()."""
         if not self.tracks or self.current < 0:
             return
-        next_index = (self.current + 1) % len(self.tracks)
+        next_index = self._pick_next(natural=True)
+        self.queued_index = None
+        if next_index is None:
+            return
         # Já envia a capa da próxima faixa para o host público, para que ela
         # apareça no Discord imediatamente quando a troca acontecer.
         self.cover_uploader.request(self.tracks[next_index].rpc_cover_name)
@@ -1268,12 +1724,18 @@ class PedradaPlayer:
         if not self.playing or self.paused or self.current < 0:
             return
         if self.queued_index is None:
-            self.play_track((self.current + 1) % len(self.tracks))
+            next_index = self._pick_next(natural=True)
+            if next_index is None:
+                self._stop_at_end()
+                return
+            self.play_track(next_index)
             return
 
         # A próxima já começou no mixer. Atualizamos somente estado, UI e RPC;
         # não chamamos stop/load/play e, portanto, não introduzimos silêncio.
         self._finish_stats_session(completed=True)
+        if self.queued_index != self.current:
+            self._remember_track(self.current)
         self.current = self.queued_index
         self.queued_index = None
         self.position = 0.0
@@ -1281,7 +1743,23 @@ class PedradaPlayer:
         self._begin_stats_session(self.current)
         self._queue_next_track()
         self._refresh_track_ui()
+        self._update_play_button()
         self._update_rpc()
+
+    def _stop_at_end(self) -> None:
+        self._finish_stats_session(completed=True)
+        self.playing = False
+        self.paused = False
+        self.queued_index = None
+        if 0 <= self.current < len(self.tracks):
+            track = self.tracks[self.current]
+            self.position = track.duration
+            self.progress.set(self.position)
+            self.time_label.configure(
+                text=f"{format_time(self.position)} / {format_time(track.duration)}"
+            )
+        self._update_play_button()
+        self.rpc.set_activity(None)
 
     def toggle_play(self) -> None:
         if not self.tracks:
@@ -1294,21 +1772,26 @@ class PedradaPlayer:
             self.paused = False
             self.position_anchor = time.monotonic()
             self.stats_last_position = self.position
-            self.play_btn.configure(text="❚❚")
         else:
             self.position = self.current_position()
             self.stats.flush()
             pygame.mixer.music.pause()
             self.paused = True
-            self.play_btn.configure(text="▶")
+        self._update_play_button()
         self._update_rpc()
 
     def next(self) -> None:
         if self.tracks:
-            self.play_track((self.current + 1) % len(self.tracks))
+            next_index = self._pick_next(natural=False)
+            if next_index is not None:
+                self.play_track(next_index)
 
     def prev(self) -> None:
-        if self.tracks:
+        if not self.tracks:
+            return
+        if self.shuffle and self.play_history:
+            self.play_track(self.play_history.pop(), remember=False)
+        else:
             self.play_track((self.current - 1) % len(self.tracks))
 
     def _seek(self, value: float) -> None:
@@ -1318,7 +1801,13 @@ class PedradaPlayer:
         try:
             pygame.mixer.music.set_pos(target)
         except pygame.error:
-            return
+            # Alguns backends do SDL_mixer não implementam set_pos para MP3.
+            try:
+                pygame.mixer.music.play(start=target)
+                if self.paused:
+                    pygame.mixer.music.pause()
+            except pygame.error:
+                return
         self.position = target
         self.position_anchor = time.monotonic()
         self.stats_last_position = target
@@ -1327,8 +1816,9 @@ class PedradaPlayer:
         self.seek_after_id = self.root.after(250, self._update_rpc)
 
     def _volume(self, value: float) -> None:
+        self.initial_volume = int(float(value))
         pygame.mixer.music.set_volume(float(value) / 100)
-        self.vol_label.configure(text=f"Vol {int(float(value))}%")
+        self.vol_label.configure(text=f"Vol {self.initial_volume}%")
 
     def current_position(self) -> float:
         if self.current < 0:
@@ -1381,7 +1871,7 @@ class PedradaPlayer:
         try:
             while True:
                 connected, message = self.rpc_queue.get_nowait()
-                self.rpc_dot.configure(text_color=ACCENT if connected else "#6b7280")
+                self.rpc_dot.configure(text_color=ACCENT if connected else DOT_OFF)
                 self.rpc_label.configure(text=message)
         except queue.Empty:
             pass
@@ -1440,29 +1930,81 @@ class PedradaPlayer:
 
     # ---------- Aparência ----------
     def _refresh_track_ui(self) -> None:
+        if not 0 <= self.current < len(self.tracks):
+            return
         track = self.tracks[self.current]
         number = track.number if track.number is not None else self.current + 1
         self.title_label.configure(text=track.display_title)
         self.artist_label.configure(text=track.display_artist)
         self.num_label.configure(text=f"FAIXA {number:02d} DE {len(self.tracks)}")
-        self.play_btn.configure(text="❚❚")
         self.progress.configure(to=max(1.0, track.duration))
         self.progress.set(0)
         self._show_cover(track.cover)
         self._apply_accent(track.cover)
-        for index, button in enumerate(self.row_buttons):
-            button.configure(
-                fg_color="#1d2a22" if index == self.current else "transparent",
-                text_color=self.accent if index == self.current else TEXT,
-            )
+        self._highlight_playlist()
+        self._update_play_button()
+
+    def _update_play_button(self) -> None:
+        if hasattr(self, "play_btn"):
+            self.play_btn.configure(text="❚❚" if self.playing and not self.paused else "▶")
 
     def _apply_accent(self, image: Image.Image | None) -> None:
         self.accent = dominant_color(image)
         dark = self._darken(self.accent)
-        self.play_btn.configure(fg_color=self.accent, hover_color=dark)
+        self.play_btn.configure(
+            fg_color=self.accent, hover_color=dark, text_color=readable_text(self.accent),
+        )
         self.progress.configure(progress_color=self.accent, button_color=self.accent, button_hover_color=dark)
         self.volume.configure(progress_color=self.accent, button_color=self.accent, button_hover_color=dark)
         self.artist_label.configure(text_color=self.accent)
+
+    def _change_theme(self, name: str) -> None:
+        name = str(name)
+        if name == self.theme_name:
+            return
+        self.theme_name = apply_theme(name)
+        self.theme_var.set(self.theme_name)
+        if self.stats_window is not None and self.stats_window.winfo_exists():
+            self.stats_window.destroy()
+        self.stats_window = None
+        self._rebuild_ui()
+        self._save_preferences()
+
+    def _rebuild_ui(self) -> None:
+        volume = int(self.volume.get()) if hasattr(self, "volume") else self.initial_volume
+        self.initial_volume = volume
+        position = self.current_position()
+        self.position = position
+        self.position_anchor = time.monotonic()
+        for widget in self.root.winfo_children():
+            widget.destroy()
+        self.row_buttons.clear()
+        self._build_ui()
+        self.folder_label.configure(
+            text=f"{self.folder} · {len(self.tracks)} faixas"
+            if self.folder else "Nenhuma pasta selecionada"
+        )
+        self.theme_var.set(self.theme_name)
+        self._render_playlist()
+        if 0 <= self.current < len(self.tracks):
+            self._refresh_track_ui()
+            self.progress.configure(to=max(1.0, self.tracks[self.current].duration))
+            self.progress.set(self.position)
+            self.time_label.configure(
+                text=f"{format_time(self.position)} / "
+                     f"{format_time(self.tracks[self.current].duration)}"
+            )
+        self._update_mode_buttons()
+        self._update_play_button()
+
+    def _save_preferences(self) -> None:
+        self.config.update({
+            "theme": self.theme_name,
+            "volume": int(self.initial_volume),
+            "shuffle": self.shuffle,
+            "repeat": self.repeat_mode,
+        })
+        save_config(self.config)
 
     @staticmethod
     def _darken(color: str, factor: float = 0.82) -> str:
@@ -1478,12 +2020,13 @@ class PedradaPlayer:
         if image is None:
             image = Image.new("RGB", (310, 310), PANEL)
             draw = ImageDraw.Draw(image)
-            draw.text((155, 155), "♪", fill="#3a424e", anchor="mm")
+            draw.text((155, 155), "♪", fill=SCROLL_HOVER, anchor="mm")
         display = rounded_image(image, 302, 24)
         self.cover_photo = ctk.CTkImage(light_image=display, dark_image=display, size=(302, 302))
         self.cover_label.configure(image=self.cover_photo)
 
     def _on_close(self) -> None:
+        self._save_preferences()
         self._finish_stats_session()
         self.stats.close()
         self.rpc.close()
@@ -1554,6 +2097,30 @@ def print_status(days: int | None, as_json: bool = False) -> None:
     else:
         print("  (sem dados)")
 
+    print("\n  ÁLBUNS MAIS OUVIDOS")
+    if data["top_albums"]:
+        maximum = data["top_albums"][0]["seconds"] or 1
+        for position, item in enumerate(data["top_albums"], start=1):
+            print(
+                f"  {position:>2}. {item['album']}  "
+                f"{format_duration_long(item['seconds'])}  "
+                f"{_text_bar(item['seconds'], maximum)}"
+            )
+    else:
+        print("  (sem dados)")
+
+    print("\n  GÊNEROS MAIS OUVIDOS")
+    if data["top_genres"]:
+        maximum = data["top_genres"][0]["seconds"] or 1
+        for position, item in enumerate(data["top_genres"], start=1):
+            print(
+                f"  {position:>2}. {item['genre']}  "
+                f"{format_duration_long(item['seconds'])}  "
+                f"{_text_bar(item['seconds'], maximum)}"
+            )
+    else:
+        print("  (sem dados)")
+
     peak = data["peak_hour"]
     print("\n  HORÁRIOS EM QUE VOCÊ MAIS OUVE")
     if peak:
@@ -1605,17 +2172,22 @@ def main() -> None:
         "--json", action="store_true",
         help="imprime o relatório em JSON (use junto com --status)",
     )
+    parser.add_argument(
+        "--version", action="version", version=f"Pedrada Player {APP_VERSION}",
+    )
     args = parser.parse_args()
 
     if args.status:
         print_status(args.days, as_json=args.json)
         return
 
-    ctk.set_appearance_mode("dark")
-    ctk.set_default_color_theme("dark-blue")
+    config = load_config()
+    theme = apply_theme(str(config.get("theme", DEFAULT_THEME)))
+    ctk.set_appearance_mode("light" if theme in LIGHT_THEMES else "dark")
+    ctk.set_default_color_theme("blue" if theme in LIGHT_THEMES else "dark-blue")
     root = ctk.CTk()
-    app = PedradaPlayer(root)
-    default_folder = Path(__file__).with_name("pedrada_downloads")
+    app = PedradaPlayer(root, config)
+    default_folder = app_directory() / "pedrada_downloads"
     if args.folder:
         app.load_folder(args.folder)
     elif default_folder.is_dir():
