@@ -1,0 +1,20 @@
+[package]
+name = "pedrada-core"
+description = "Regras de domínio do Pedrada Player: faixas, busca e leitura de nomes."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+lofty = "0.25"
+rodio = "0.23"
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+unicode-normalization = "0.1"
+walkdir = "2"
+
+[dev-dependencies]
+tempfile = "3"
