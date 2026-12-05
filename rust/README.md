@@ -155,6 +155,7 @@ o mesmo fluxo no Windows.
   derivado da capa iguais aos do app Python.
 - Discord Rich Presence: atividade "Ouvindo" com título, artista, álbum,
   tempo decorrido/restante, capa e botão "Abrir música" quando a tag tem link.
+  Usa o socket Unix do Discord no Linux/macOS e o named pipe no Windows.
 - Capas do Discord exportadas em JPEG 512×512 para
   `~/.cache/pedrada-player/discord-covers`, com upload em segundo plano para o
   Litterbox (72h) ou uso de `PEDRADA_COVER_BASE_URL` para um host próprio.
@@ -171,9 +172,6 @@ PEDRADA_COVER_BASE_URL         URL HTTPS própria que serve a pasta de capas
 
 - O `rodio` 0.23 não decodifica Opus; os arquivos `.opus` aparecem na lista,
   mas falham ao tocar. O player Python também depende do suporte do SDL_mixer.
-- O RPC fala o socket Unix do Discord (`discord-ipc-*`), como o `pypresence`
-  no Linux/macOS. No Windows o named pipe ainda não foi portado, então o
-  indicador mostra "Abra o Discord".
 - O seletor de pasta usa o diálogo nativo via `rfd`; em ambientes sem portal
   XDG ele pode abrir um seletor alternativo.
 
@@ -191,8 +189,6 @@ PEDRADA_COVER_BASE_URL         URL HTTPS própria que serve a pasta de capas
 
 - **Opus**: decidir entre aceitar a limitação do `rodio` ou adicionar um
   decodificador separado.
-- **Windows**: implementar o RPC pelo named pipe do Discord para a paridade
-  completa no empacotamento.
 - **Paridade**: o Python só deve ser aposentado quando o empacotamento estiver
   equivalente.
 

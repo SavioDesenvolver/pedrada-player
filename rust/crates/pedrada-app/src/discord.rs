@@ -9,7 +9,9 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io;
+#[cfg(unix)]
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -363,17 +365,137 @@ fn ipc_dirs() -> Vec<PathBuf> {
     directories
 }
 
-#[cfg(not(unix))]
-struct Connection;
+#[cfg(windows)]
+struct Connection {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 impl Connection {
-    fn connect(_client_id: &str) -> Option<Self> {
-        None
+    fn connect(client_id: &str) -> Option<Self> {
+        use windows_sys::Win32::Foundation::{
+            GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        };
+
+        let mut handle: HANDLE = INVALID_HANDLE_VALUE;
+        for index in 0..10 {
+            let path = format!("\\\\.\\pipe\\discord-ipc-{index}");
+            let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+            let candidate = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    std::ptr::null_mut(),
+                )
+            };
+            if candidate != INVALID_HANDLE_VALUE {
+                handle = candidate;
+                break;
+            }
+        }
+        if handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+
+        let mut connection = Self { handle };
+        let handshake = json!({ "v": 1, "client_id": client_id }).to_string();
+        connection.write_frame(OP_HANDSHAKE, &handshake).ok()?;
+        // Resposta READY do Discord; o conteúdo não é necessário.
+        connection.read_frame().ok()?;
+        Some(connection)
     }
 
-    fn set_activity(&mut self, _activity: Option<&Activity>) -> io::Result<()> {
-        Err(io::Error::other("Discord IPC indisponível"))
+    fn set_activity(&mut self, activity: Option<&Activity>) -> io::Result<()> {
+        let mut args = Map::new();
+        args.insert("pid".into(), json!(process::id()));
+        if let Some(activity) = activity {
+            args.insert("activity".into(), activity.to_json());
+        }
+        let payload = json!({
+            "cmd": "SET_ACTIVITY",
+            "args": Value::Object(args),
+            "nonce": nonce(),
+        })
+        .to_string();
+        self.write_frame(OP_FRAME, &payload)
+    }
+
+    fn write_frame(&mut self, opcode: u32, payload: &str) -> io::Result<()> {
+        let mut header = [0u8; 8];
+        header[0..4].copy_from_slice(&opcode.to_le_bytes());
+        header[4..8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        self.write_all(&header)?;
+        self.write_all(payload.as_bytes())
+    }
+
+    fn write_all(&mut self, mut data: &[u8]) -> io::Result<()> {
+        use windows_sys::Win32::Storage::FileSystem::WriteFile;
+
+        while !data.is_empty() {
+            let mut written = 0u32;
+            let ok = unsafe {
+                WriteFile(
+                    self.handle,
+                    data.as_ptr(),
+                    data.len() as u32,
+                    &mut written,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 || written == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            data = &data[written as usize..];
+        }
+        Ok(())
+    }
+
+    fn read_frame(&mut self) -> io::Result<(u32, String)> {
+        let mut header = [0u8; 8];
+        self.read_exact(&mut header)?;
+        let opcode = u32::from_le_bytes(header[0..4].try_into().expect("cabeçalho de 4 bytes"));
+        let length = u32::from_le_bytes(header[4..8].try_into().expect("tamanho de 4 bytes"));
+        let mut body = vec![0u8; length as usize];
+        self.read_exact(&mut body)?;
+        Ok((opcode, String::from_utf8_lossy(&body).into_owned()))
+    }
+
+    fn read_exact(&mut self, mut data: &mut [u8]) -> io::Result<()> {
+        use windows_sys::Win32::Storage::FileSystem::ReadFile;
+
+        while !data.is_empty() {
+            let mut read = 0u32;
+            let ok = unsafe {
+                ReadFile(
+                    self.handle,
+                    data.as_mut_ptr(),
+                    data.len() as u32,
+                    &mut read,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 || read == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            data = &mut data[read as usize..];
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Connection {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.handle);
+        }
     }
 }
 
