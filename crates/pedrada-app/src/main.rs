@@ -6,14 +6,15 @@ use std::thread;
 use std::time::Duration;
 
 use pedrada_core::{
-    format_duration_long, format_time, scan_folder, AudioEngine, FilterField, ListeningStats,
-    PlaybackEvent, Playlist, RepeatMode, StatsSummary, WEEKDAY_NAMES,
+    format_duration_long, format_time, scan_folder, text_bar, AudioEngine, FilterField,
+    ListeningStats, PlaybackEvent, Playlist, RepeatMode, StatsSummary, WEEKDAY_NAMES,
 };
 
 mod discord;
 mod gui;
+mod updater;
 
-const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 struct FolderOptions {
     recursive: bool,
@@ -42,15 +43,19 @@ fn main() {
     let mut shuffle = false;
     let mut repeat = RepeatMode::Off;
     let mut record: Option<PathBuf> = None;
+    let mut check_update = false;
+    let mut update = false;
 
     let mut args = env::args().skip(1);
     while let Some(argument) = args.next() {
         match argument.as_str() {
             "--version" | "-V" => {
-                println!("Pedrada Player (Rust) {APP_VERSION}");
+                println!("Pedrada Player {APP_VERSION}");
                 return;
             }
             "--json" => json = true,
+            "--check-update" => check_update = true,
+            "--update" => update = true,
             "--no-recursive" => recursive = false,
             "--play" => play = true,
             "--gui" => gui = true,
@@ -118,6 +123,16 @@ fn main() {
         }
     }
 
+    if check_update {
+        check_for_updates();
+        return;
+    }
+
+    if update {
+        install_update();
+        return;
+    }
+
     if status {
         show_stats(&pedrada_core::stats_db_path(), days, json);
         return;
@@ -129,6 +144,9 @@ fn main() {
     }
 
     if gui || folder.is_none() {
+        // Sem pasta informada, abre a biblioteca padrão `pedrada_downloads`
+        // ao lado do executável, como o player Python faz.
+        let folder = folder.or_else(default_music_folder);
         if let Err(error) = gui::run(folder) {
             eprintln!("Não foi possível abrir a interface: {error}");
             process::exit(1);
@@ -151,6 +169,71 @@ fn main() {
             record,
         },
     );
+}
+
+/// Consulta o GitHub e informa se há uma versão nova.
+fn check_for_updates() {
+    println!("Pedrada Player {APP_VERSION}");
+    match updater::check() {
+        Ok(Some(release)) => {
+            println!(
+                "Atualização disponível: {} (versão atual {APP_VERSION}).\n{}",
+                release.tag,
+                release.notes.trim()
+            );
+            println!("Use `--update` para instalar.");
+        }
+        Ok(None) => println!("Você já está na versão mais recente."),
+        Err(error) => {
+            eprintln!("Não foi possível verificar atualizações: {error}");
+            process::exit(1);
+        }
+    }
+}
+
+/// Baixa e instala a release mais recente publicada no GitHub.
+fn install_update() {
+    println!("Verificando atualizações do Pedrada Player…");
+    let release = match updater::check() {
+        Ok(Some(release)) => release,
+        Ok(None) => {
+            println!("Você já está na versão mais recente ({APP_VERSION}).");
+            return;
+        }
+        Err(error) => {
+            eprintln!("Não foi possível verificar atualizações: {error}");
+            process::exit(1);
+        }
+    };
+
+    println!("Baixando {}…", release.tag);
+    match updater::install(&release) {
+        Ok(outcome) => {
+            println!(
+                "Atualizado para {}.\n{}",
+                release.tag,
+                match outcome {
+                    updater::InstallOutcome::Replaced => "Reinicie o app para usar a versão nova.",
+                    updater::InstallOutcome::Scheduled =>
+                        "O app será reiniciado quando esta janela fechar.",
+                }
+            );
+        }
+        Err(error) => {
+            eprintln!("Falha ao atualizar: {error}");
+            process::exit(1);
+        }
+    }
+}
+
+/// Pasta `pedrada_downloads` ao lado do executável, quando ela existe.
+///
+/// É o mesmo padrão do player Python: um executável portátil pode viajar com
+/// a biblioteca ao lado, e a pasta só é aberta quando realmente existe.
+fn default_music_folder() -> Option<PathBuf> {
+    let executable = env::current_exe().ok()?;
+    let folder = executable.parent()?.join("pedrada_downloads");
+    folder.is_dir().then_some(folder)
 }
 
 fn show_folder(folder: &PathBuf, options: FolderOptions) {
@@ -225,94 +308,188 @@ fn show_stats(path: &PathBuf, days: Option<u32>, json: bool) {
     }
 }
 
+/// Relatório de audição no terminal, no mesmo formato do player Python.
 fn print_stats(summary: &StatsSummary) {
     let period = summary
         .period_days
         .map(|days| format!("últimos {days} dias"))
         .unwrap_or_else(|| "todo o período".to_string());
 
-    println!("Status de audição ({period})");
-    println!("Tempo ouvido: {}", format_duration_long(summary.seconds));
-    println!("Músicas iniciadas: {}", summary.plays);
-    println!("Faixas diferentes: {}", summary.tracks);
-    println!("Dias ativos: {}", summary.days_active);
-
-    if let Some(peak) = &summary.peak_hour {
-        println!("Horário de pico: {:02}h", peak.hour);
+    println!();
+    println!("  PEDRADA PLAYER · STATUS — {period}");
+    println!("  {}", "─".repeat(58));
+    if summary.plays == 0 {
+        println!("  Nenhuma música registrada ainda. Toque algo no player primeiro.");
+        println!();
+        return;
     }
-    if let Some(peak) = &summary.peak_weekday {
-        println!("Dia de pico: {}", WEEKDAY_NAMES[peak.weekday as usize]);
+
+    println!(
+        "  Tempo ouvido ....... {:>14}",
+        format_duration_long(summary.seconds)
+    );
+    println!("  Músicas iniciadas .. {:>14}", summary.plays);
+    println!("  Faixas diferentes .. {:>14}", summary.tracks);
+    println!("  Dias com audição ... {:>14}", summary.days_active);
+    if let Some(first_at) = summary.first_at {
+        let first = chrono::DateTime::from_timestamp(first_at as i64, 0)
+            .map(|date| {
+                date.with_timezone(&chrono::Local)
+                    .format("%d/%m/%Y %H:%M")
+                    .to_string()
+            })
+            .unwrap_or_else(|| "--".to_string());
+        println!("  Primeiro registro .. {first:>14}");
     }
 
     print_top_tracks(summary);
     print_top_artists(summary);
     print_top_albums(summary);
     print_top_genres(summary);
+    print_hours(summary);
+    print_weekdays(summary);
+    print_recent(summary);
 }
 
 fn print_top_tracks(summary: &StatsSummary) {
+    println!("\n  MÚSICAS MAIS OUVIDAS");
     if summary.top_tracks.is_empty() {
+        println!("  (sem dados)");
         return;
     }
-    println!("\nMúsicas mais ouvidas:");
-    for (index, track) in summary.top_tracks.iter().take(5).enumerate() {
+    let maximum = summary.top_tracks[0].seconds.max(1.0);
+    for (position, track) in summary.top_tracks.iter().enumerate() {
+        println!("  {:>2}. {} — {}", position + 1, track.title, track.artist);
         println!(
-            "{}. {} — {} ({}× · {})",
-            index + 1,
-            track.title,
-            track.artist,
+            "      {}× · {}  {}",
             track.plays,
-            format_duration_long(track.seconds)
+            format_duration_long(track.seconds),
+            text_bar(track.seconds, maximum, 18)
         );
     }
 }
 
 fn print_top_artists(summary: &StatsSummary) {
+    println!("\n  ARTISTAS MAIS OUVIDOS");
     if summary.top_artists.is_empty() {
+        println!("  (sem dados)");
         return;
     }
-    println!("\nArtistas mais ouvidos:");
-    for (index, artist) in summary.top_artists.iter().take(5).enumerate() {
+    let maximum = summary.top_artists[0].seconds.max(1.0);
+    for (position, artist) in summary.top_artists.iter().enumerate() {
         println!(
-            "{}. {} ({}× · {})",
-            index + 1,
+            "  {:>2}. {}  {}  {}",
+            position + 1,
             artist.artist,
-            artist.plays,
-            format_duration_long(artist.seconds)
+            format_duration_long(artist.seconds),
+            text_bar(artist.seconds, maximum, 18)
         );
     }
 }
 
 fn print_top_albums(summary: &StatsSummary) {
+    println!("\n  ÁLBUNS MAIS OUVIDOS");
     if summary.top_albums.is_empty() {
+        println!("  (sem dados)");
         return;
     }
-    println!("\nÁlbuns mais ouvidos:");
-    for (index, album) in summary.top_albums.iter().take(5).enumerate() {
+    let maximum = summary.top_albums[0].seconds.max(1.0);
+    for (position, album) in summary.top_albums.iter().enumerate() {
         println!(
-            "{}. {} ({}× · {})",
-            index + 1,
+            "  {:>2}. {}  {}  {}",
+            position + 1,
             album.album,
-            album.plays,
-            format_duration_long(album.seconds)
+            format_duration_long(album.seconds),
+            text_bar(album.seconds, maximum, 18)
         );
     }
 }
 
 fn print_top_genres(summary: &StatsSummary) {
+    println!("\n  GÊNEROS MAIS OUVIDOS");
     if summary.top_genres.is_empty() {
+        println!("  (sem dados)");
         return;
     }
-    println!("\nGêneros mais ouvidos:");
-    for (index, genre) in summary.top_genres.iter().take(5).enumerate() {
+    let maximum = summary.top_genres[0].seconds.max(1.0);
+    for (position, genre) in summary.top_genres.iter().enumerate() {
         println!(
-            "{}. {} ({}× · {})",
-            index + 1,
+            "  {:>2}. {}  {}  {}",
+            position + 1,
             genre.genre,
-            genre.plays,
-            format_duration_long(genre.seconds)
+            format_duration_long(genre.seconds),
+            text_bar(genre.seconds, maximum, 18)
         );
     }
+}
+
+fn print_hours(summary: &StatsSummary) {
+    println!("\n  HORÁRIOS EM QUE VOCÊ MAIS OUVE");
+    if let Some(peak) = &summary.peak_hour {
+        println!(
+            "  Pico: {:02}h com {}",
+            peak.hour,
+            format_duration_long(peak.seconds)
+        );
+    }
+    let maximum = summary
+        .hours
+        .iter()
+        .map(|hour| hour.seconds)
+        .fold(0.0_f64, f64::max)
+        .max(1.0);
+    for hour in &summary.hours {
+        if hour.seconds > 0.0 {
+            println!(
+                "  {:02}h  {}  {}",
+                hour.hour,
+                text_bar(hour.seconds, maximum, 28),
+                format_duration_long(hour.seconds)
+            );
+        }
+    }
+}
+
+fn print_weekdays(summary: &StatsSummary) {
+    println!("\n  DIAS DA SEMANA");
+    if let Some(peak) = &summary.peak_weekday {
+        println!("  Pico: {}", WEEKDAY_NAMES[peak.weekday as usize]);
+    }
+    let maximum = summary
+        .weekdays
+        .iter()
+        .map(|weekday| weekday.seconds)
+        .fold(0.0_f64, f64::max)
+        .max(1.0);
+    for weekday in &summary.weekdays {
+        println!(
+            "  {:<3}  {}  {}",
+            WEEKDAY_NAMES[weekday.weekday as usize],
+            text_bar(weekday.seconds, maximum, 28),
+            format_duration_long(weekday.seconds)
+        );
+    }
+}
+
+fn print_recent(summary: &StatsSummary) {
+    println!("\n  HISTÓRICO RECENTE");
+    for item in &summary.recent {
+        let when = chrono::DateTime::from_timestamp(item.started_at as i64, 0)
+            .map(|date| {
+                date.with_timezone(&chrono::Local)
+                    .format("%d/%m %H:%M")
+                    .to_string()
+            })
+            .unwrap_or_else(|| "--".to_string());
+        println!(
+            "  {}  {} — {}  ({})",
+            when,
+            item.title,
+            item.artist,
+            format_duration_long(item.listened_seconds)
+        );
+    }
+    println!();
 }
 
 fn print_json(value: &impl serde::Serialize) {
@@ -441,7 +618,7 @@ fn print_now_playing(engine: &AudioEngine) {
 }
 
 fn print_usage() {
-    println!("Pedrada Player (Rust) {APP_VERSION}");
+    println!("Pedrada Player {APP_VERSION}");
     println!();
     println!("Uso:");
     println!("  pedrada-app [--gui] [pasta]");
@@ -464,6 +641,8 @@ fn print_usage() {
     println!("  --stats <banco> mostra as estatísticas de audição");
     println!("  --status        usa o banco padrão (~/.local/share/pedrada-player/stats.db)");
     println!("  --days <n>      filtra as estatísticas pelos últimos N dias");
+    println!("  --check-update  verifica se há versão nova no GitHub");
+    println!("  --update        baixa e instala a versão mais recente");
     println!("  --version       mostra a versão");
     println!("  --help          mostra esta ajuda");
 }

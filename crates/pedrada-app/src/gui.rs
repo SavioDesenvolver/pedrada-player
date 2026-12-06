@@ -21,6 +21,8 @@ use pedrada_core::{
 };
 
 use crate::discord::{self, Activity, CoverUploader, DiscordRpc};
+use crate::updater::{self, Updater};
+use crate::APP_VERSION;
 
 const COVER_SIZE: f32 = 280.0;
 const COVER_RADIUS: f32 = 22.0;
@@ -321,6 +323,12 @@ struct PedradaApp {
     uploader: CoverUploader,
     upload_ready: Receiver<String>,
 
+    updater: Updater,
+    /// Janela de aviso de atualização aberta.
+    update_prompt: bool,
+    /// Release já dispensada pelo usuário nesta execução.
+    update_dismissed: Option<String>,
+
     last_position: f64,
 }
 
@@ -354,6 +362,9 @@ impl PedradaApp {
             discord: DiscordRpc::new(),
             uploader,
             upload_ready,
+            updater: Updater::new(),
+            update_prompt: false,
+            update_dismissed: None,
             last_position: 0.0,
         };
 
@@ -469,6 +480,7 @@ impl PedradaApp {
                 self.begin_stats(index);
                 self.last_position = 0.0;
                 self.update_rpc();
+                self.prewarm_next_cover();
             }
             Err(error) => self.audio_error = Some(error.to_string()),
         }
@@ -570,6 +582,7 @@ impl PedradaApp {
                 self.begin_stats(index);
                 self.last_position = 0.0;
                 self.update_rpc();
+                self.prewarm_next_cover();
             }
             PlaybackEvent::Ended => {
                 let completed = self.track_completed();
@@ -764,6 +777,27 @@ impl PedradaApp {
             button_url: track.source_url.clone(),
         };
         self.discord.set_activity(Some(activity));
+    }
+
+    /// Envia a capa da próxima faixa em segundo plano.
+    ///
+    /// Igual ao `_queue_next_track` do player Python: quando a faixa troca,
+    /// a URL já existe e o Discord mostra a capa nova de imediato.
+    fn prewarm_next_cover(&mut self) {
+        let Some(next) = self
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.playback().peek_next(true))
+        else {
+            return;
+        };
+        let Some(track) = self.playlist.tracks().get(next) else {
+            return;
+        };
+        let Some(name) = discord::export_cover(track) else {
+            return;
+        };
+        self.uploader.request(&name);
     }
 
     /// URL pública da capa; dispara o envio quando ainda não houver uma.
@@ -1400,7 +1434,12 @@ impl PedradaApp {
         }
     }
 
-    fn stats_viewport(&mut self, ctx: &egui::Context) {
+    /// Painel de estatísticas em uma janela egui dentro do mesmo viewport.
+    ///
+    /// Antes era uma janela nativa extra (`show_viewport_immediate`), que no
+    /// Windows sofre com piscadas, foco briguento e travete no redimensionar.
+    /// Uma `egui::Window` comum tem o mesmo visual em todas as plataformas.
+    fn stats_window(&mut self, ctx: &egui::Context) {
         if !self.stats_open {
             return;
         }
@@ -1412,211 +1451,361 @@ impl PedradaApp {
         let days = self.stats_days;
         let mut action: Option<Option<u32>> = None;
         let mut refresh = false;
-        let mut close_requested = false;
+        let mut check_update = false;
+        let mut open = true;
 
-        let viewport_id = egui::ViewportId::from_hash_of("pedrada-status");
-        let builder = egui::ViewportBuilder::default()
-            .with_title("Pedrada Player · Status")
-            .with_inner_size([820.0, 860.0])
-            .with_min_inner_size([620.0, 560.0])
-            .with_resizable(true);
+        egui::Window::new("Pedrada Player · Status")
+            .open(&mut open)
+            .default_size([820.0, 860.0])
+            .min_width(620.0)
+            .min_height(560.0)
+            .resizable(true)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                let full = ui.max_rect();
+                ui.painter().rect_filled(full, 0.0, palette.bg);
 
-        ctx.show_viewport_immediate(viewport_id, builder, |ui, _class| {
-            let viewport_ctx = ui.ctx().clone();
-            if viewport_ctx.input(|input| input.viewport().close_requested()) {
-                close_requested = true;
-            }
-
-            let full = ui.max_rect();
-            ui.painter().rect_filled(full, 0.0, palette.bg);
-
-            // Cabeçalho: título, seletor de período e atualizar.
-            ui.painter().text(
-                egui::pos2(full.left() + 20.0, full.top() + 19.0),
-                Align2::LEFT_TOP,
-                "Status de audição",
-                bold(FONT_20),
-                palette.text,
-            );
-
-            let refresh_rect = Rect::from_min_size(
-                egui::pos2(full.right() - 20.0 - 36.0, full.top() + 16.0),
-                Vec2::new(36.0, 32.0),
-            );
-            if paint_button(
-                ui,
-                "atualizar-status",
-                refresh_rect,
-                "↻",
-                palette.panel,
-                palette.hover,
-                palette.text,
-                regular(15.0),
-                10.0,
-            )
-            .clicked()
-            {
-                refresh = true;
-            }
-
-            let segment_rect = Rect::from_min_size(
-                egui::pos2(refresh_rect.left() - 8.0 - 136.0, full.top() + 16.0),
-                Vec2::new(136.0, 32.0),
-            );
-            ui.painter().rect_filled(segment_rect, 8.0, palette.panel);
-            let periods: [(&str, Option<u32>); 3] =
-                [("7 dias", Some(7)), ("30 dias", Some(30)), ("Tudo", None)];
-            let segment_width = segment_rect.width() / 3.0;
-            for (index, (label, period_days)) in periods.iter().enumerate() {
-                let rect = Rect::from_min_size(
-                    egui::pos2(
-                        segment_rect.left() + segment_width * index as f32,
-                        segment_rect.top(),
-                    ),
-                    Vec2::new(segment_width, segment_rect.height()),
-                );
-                let response =
-                    ui.interact(rect, ui.scope_id().with(("periodo", index)), Sense::click());
-                let selected = days == *period_days;
-                let fill = if selected {
-                    if response.hovered() {
-                        palette.accent_dark
-                    } else {
-                        palette.accent
-                    }
-                } else if response.hovered() {
-                    palette.hover
-                } else {
-                    palette.panel
-                };
-                if selected {
-                    let fill_rect = Rect::from_min_max(
-                        egui::pos2(rect.left() + 1.0, rect.top() + 5.0),
-                        egui::pos2(rect.right() - 1.0, rect.bottom() - 5.0),
-                    );
-                    ui.painter().rect_filled(fill_rect, 6.0, fill);
-                }
-                let text_color = palette.text;
+                // Cabeçalho: título, seletor de período e atualizar.
                 ui.painter().text(
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    *label,
-                    regular(FONT_11),
-                    text_color,
+                    egui::pos2(full.left() + 20.0, full.top() + 19.0),
+                    Align2::LEFT_TOP,
+                    "Status de audição",
+                    bold(FONT_20),
+                    palette.text,
                 );
-                if response.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+
+                let refresh_rect = Rect::from_min_size(
+                    egui::pos2(full.right() - 20.0 - 36.0, full.top() + 16.0),
+                    Vec2::new(36.0, 32.0),
+                );
+                if paint_button(
+                    ui,
+                    "atualizar-status",
+                    refresh_rect,
+                    "↻",
+                    palette.panel,
+                    palette.hover,
+                    palette.text,
+                    regular(15.0),
+                    10.0,
+                )
+                .clicked()
+                {
+                    refresh = true;
                 }
-                if response.clicked() {
-                    action = Some(*period_days);
+
+                // Verificação manual de atualização, à esquerda do período.
+                let update_rect = Rect::from_min_size(
+                    egui::pos2(full.left() + 222.0, full.top() + 16.0),
+                    Vec2::new(168.0, 32.0),
+                );
+                if paint_button(
+                    ui,
+                    "verificar-atualizacao",
+                    update_rect,
+                    "⟳  Verificar atualização",
+                    palette.panel,
+                    palette.hover,
+                    palette.text,
+                    regular(FONT_10),
+                    8.0,
+                )
+                .clicked()
+                {
+                    check_update = true;
                 }
-            }
 
-            let period_text = match days {
-                Some(days) => format!("Resumo de últimos {days} dias · dados salvos localmente"),
-                None => "Resumo de todo o período · dados salvos localmente".to_string(),
-            };
-            ui.painter().text(
-                egui::pos2(full.left() + 22.0, full.top() + 59.0),
-                Align2::LEFT_TOP,
-                period_text,
-                regular(FONT_11),
-                palette.muted,
-            );
-
-            // Corpo rolável.
-            let body_rect = Rect::from_min_max(
-                egui::pos2(full.left() + 14.0, full.top() + 92.0),
-                egui::pos2(full.right() - 18.0, full.bottom() - 14.0),
-            );
-            let mut body = ui.new_child(
-                UiBuilder::new()
-                    .max_rect(body_rect)
-                    .layout(egui::Layout::top_down(egui::Align::Min)),
-            );
-            body.set_clip_rect(body_rect);
-            body.spacing_mut().item_spacing = Vec2::ZERO;
-            body.spacing_mut().scroll.floating = false;
-            body.spacing_mut().scroll.bar_width = 8.0;
-            body.spacing_mut().scroll.bar_inner_margin = 5.0;
-            body.spacing_mut().scroll.bar_outer_margin = 0.0;
-            body.spacing_mut().scroll.content_margin = Margin::ZERO;
-            body.spacing_mut().scroll.foreground_color = false;
-            body.spacing_mut().indent = 6.0;
-            body.style_mut().visuals.widgets.inactive.bg_fill = palette.scroll;
-            body.style_mut().visuals.widgets.hovered.bg_fill = palette.scroll_hover;
-            body.style_mut().visuals.widgets.active.bg_fill = palette.scroll_hover;
-            body.style_mut().visuals.extreme_bg_color = palette.bg;
-
-            let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
-            if let Some(offset) = std::env::var("PEDRADA_GUI_STATUS_SCROLL")
-                .ok()
-                .and_then(|value| value.parse::<f32>().ok())
-            {
-                scroll = scroll.vertical_scroll_offset(offset);
-            }
-            scroll.show(&mut body, |ui| {
-                ui.add_space(4.0);
-                ui.indent("status-conteudo", |ui| {
-                    if let Some(error) = &error {
-                        ui.add_space(8.0);
-                        ui.label(
-                            egui::RichText::new(error)
-                                .color(Color32::from_rgb(220, 90, 90))
-                                .size(FONT_11),
-                        );
-                        return;
-                    }
-                    let Some(summary) = &summary else {
-                        ui.add_space(60.0);
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                egui::RichText::new("Abra para carregar as estatísticas.")
-                                    .color(palette.muted)
-                                    .size(FONT_12),
-                            );
-                        });
-                        return;
+                let segment_rect = Rect::from_min_size(
+                    egui::pos2(refresh_rect.left() - 8.0 - 136.0, full.top() + 16.0),
+                    Vec2::new(136.0, 32.0),
+                );
+                ui.painter().rect_filled(segment_rect, 8.0, palette.panel);
+                let periods: [(&str, Option<u32>); 3] =
+                    [("7 dias", Some(7)), ("30 dias", Some(30)), ("Tudo", None)];
+                let segment_width = segment_rect.width() / 3.0;
+                for (index, (label, period_days)) in periods.iter().enumerate() {
+                    let rect = Rect::from_min_size(
+                        egui::pos2(
+                            segment_rect.left() + segment_width * index as f32,
+                            segment_rect.top(),
+                        ),
+                        Vec2::new(segment_width, segment_rect.height()),
+                    );
+                    let response =
+                        ui.interact(rect, ui.scope_id().with(("periodo", index)), Sense::click());
+                    let selected = days == *period_days;
+                    let fill = if selected {
+                        if response.hovered() {
+                            palette.accent_dark
+                        } else {
+                            palette.accent
+                        }
+                    } else if response.hovered() {
+                        palette.hover
+                    } else {
+                        palette.panel
                     };
-
-                    if summary.plays == 0 {
-                        ui.add_space(90.0);
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                egui::RichText::new(
-                                    "Nenhuma música registrada neste período ainda.\n\
-                                         Toque alguma faixa e volte aqui.",
-                                )
-                                .color(palette.muted)
-                                .size(FONT_13),
-                            );
-                        });
-                        return;
+                    if selected {
+                        let fill_rect = Rect::from_min_max(
+                            egui::pos2(rect.left() + 1.0, rect.top() + 5.0),
+                            egui::pos2(rect.right() - 1.0, rect.bottom() - 5.0),
+                        );
+                        ui.painter().rect_filled(fill_rect, 6.0, fill);
                     }
+                    let text_color = palette.text;
+                    ui.painter().text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        *label,
+                        regular(FONT_11),
+                        text_color,
+                    );
+                    if response.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if response.clicked() {
+                        action = Some(*period_days);
+                    }
+                }
 
-                    stats_cards(ui, summary, &palette, accent);
-                    ranked_tracks(ui, summary, &palette, accent);
-                    ranked_artists(ui, summary, &palette, accent);
-                    ranked_albums(ui, summary, &palette, accent);
-                    ranked_genres(ui, summary, &palette, accent);
-                    hours_section(ui, summary, &palette, accent);
-                    weekdays_section(ui, summary, &palette, accent);
-                    daily_section(ui, summary, &palette, accent);
-                    recent_section(ui, summary, &palette);
-                    ui.add_space(16.0);
+                let period_text = match days {
+                    Some(days) => {
+                        format!("Resumo de últimos {days} dias · dados salvos localmente")
+                    }
+                    None => "Resumo de todo o período · dados salvos localmente".to_string(),
+                };
+                ui.painter().text(
+                    egui::pos2(full.left() + 22.0, full.top() + 59.0),
+                    Align2::LEFT_TOP,
+                    period_text,
+                    regular(FONT_11),
+                    palette.muted,
+                );
+
+                // Corpo rolável.
+                let body_rect = Rect::from_min_max(
+                    egui::pos2(full.left() + 14.0, full.top() + 92.0),
+                    egui::pos2(full.right() - 18.0, full.bottom() - 14.0),
+                );
+                let mut body = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(body_rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                body.set_clip_rect(body_rect);
+                body.spacing_mut().item_spacing = Vec2::ZERO;
+                body.spacing_mut().scroll.floating = false;
+                body.spacing_mut().scroll.bar_width = 8.0;
+                body.spacing_mut().scroll.bar_inner_margin = 5.0;
+                body.spacing_mut().scroll.bar_outer_margin = 0.0;
+                body.spacing_mut().scroll.content_margin = Margin::ZERO;
+                body.spacing_mut().scroll.foreground_color = false;
+                body.spacing_mut().indent = 6.0;
+                body.style_mut().visuals.widgets.inactive.bg_fill = palette.scroll;
+                body.style_mut().visuals.widgets.hovered.bg_fill = palette.scroll_hover;
+                body.style_mut().visuals.widgets.active.bg_fill = palette.scroll_hover;
+                body.style_mut().visuals.extreme_bg_color = palette.bg;
+
+                let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
+                if let Some(offset) = std::env::var("PEDRADA_GUI_STATUS_SCROLL")
+                    .ok()
+                    .and_then(|value| value.parse::<f32>().ok())
+                {
+                    scroll = scroll.vertical_scroll_offset(offset);
+                }
+                scroll.show(&mut body, |ui| {
+                    ui.add_space(4.0);
+                    ui.indent("status-conteudo", |ui| {
+                        if let Some(error) = &error {
+                            ui.add_space(8.0);
+                            ui.label(
+                                egui::RichText::new(error)
+                                    .color(Color32::from_rgb(220, 90, 90))
+                                    .size(FONT_11),
+                            );
+                            return;
+                        }
+                        let Some(summary) = &summary else {
+                            ui.add_space(60.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Abra para carregar as estatísticas.")
+                                        .color(palette.muted)
+                                        .size(FONT_12),
+                                );
+                            });
+                            return;
+                        };
+
+                        if summary.plays == 0 {
+                            ui.add_space(90.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Nenhuma música registrada neste período ainda.\n\
+                                         Toque alguma faixa e volte aqui.",
+                                    )
+                                    .color(palette.muted)
+                                    .size(FONT_13),
+                                );
+                            });
+                            return;
+                        }
+
+                        stats_cards(ui, summary, &palette, accent);
+                        ranked_tracks(ui, summary, &palette, accent);
+                        ranked_artists(ui, summary, &palette, accent);
+                        ranked_albums(ui, summary, &palette, accent);
+                        ranked_genres(ui, summary, &palette, accent);
+                        hours_section(ui, summary, &palette, accent);
+                        weekdays_section(ui, summary, &palette, accent);
+                        daily_section(ui, summary, &palette, accent);
+                        recent_section(ui, summary, &palette);
+                        ui.add_space(16.0);
+                    });
                 });
             });
-        });
 
-        if close_requested {
+        if !open {
             self.stats_open = false;
-            ctx.send_viewport_cmd_to(viewport_id, egui::ViewportCommand::Close);
+        }
+        if check_update {
+            self.updater.check_now();
+            self.update_prompt = true;
+            self.update_dismissed = None;
         }
         if let Some(days) = action {
             self.stats_days = days;
             self.refresh_stats();
         } else if refresh {
             self.refresh_stats();
+        }
+    }
+
+    /// Verifica eventos do atualizador e abre o aviso quando há versão nova.
+    fn poll_updater(&mut self, ctx: &egui::Context) {
+        if self.updater.poll() {
+            ctx.request_repaint();
+        }
+        if let Some(outcome) = self.updater.take_outcome() {
+            updater::restart_after(outcome);
+        }
+        if let Some(release) = &self.updater.release {
+            if self.update_dismissed.as_deref() != Some(release.tag.as_str()) {
+                self.update_prompt = true;
+            }
+        }
+    }
+
+    /// Janela de atualização: progresso, notas da versão e botão de instalar.
+    fn update_window(&mut self, ctx: &egui::Context) {
+        if !self.update_prompt {
+            return;
+        }
+
+        let palette = palette(&self.theme);
+        let accent = self.accent;
+        let release = self.updater.release.clone();
+        let busy = self.updater.busy;
+        let failed = self.updater.failed;
+        let message = self.updater.message.clone();
+        let mut open = true;
+        let mut install = false;
+        let mut dismiss = false;
+
+        egui::Window::new("Atualização do Pedrada Player")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(460.0)
+            .show(ctx, |ui| {
+                ui.visuals_mut().override_text_color = Some(palette.text);
+                if busy {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            egui::RichText::new(message.clone().unwrap_or_default())
+                                .color(palette.text)
+                                .size(FONT_12),
+                        );
+                    });
+                    return;
+                }
+
+                if let Some(release) = &release {
+                    ui.label(
+                        egui::RichText::new(format!("Versão {} disponível", release.tag))
+                            .strong()
+                            .size(18.0)
+                            .color(accent),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!("Você está na versão {APP_VERSION}."))
+                            .color(palette.muted)
+                            .size(FONT_11),
+                    );
+                    ui.add_space(8.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(220.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            let notes = release.notes.trim();
+                            ui.label(
+                                egui::RichText::new(if notes.is_empty() {
+                                    "Sem notas de versão."
+                                } else {
+                                    notes
+                                })
+                                .size(FONT_11),
+                            );
+                        });
+                    ui.add_space(12.0);
+                    if failed {
+                        if let Some(message) = &message {
+                            ui.label(
+                                egui::RichText::new(message)
+                                    .color(Color32::from_rgb(220, 90, 90))
+                                    .size(FONT_10),
+                            );
+                            ui.add_space(6.0);
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Atualizar agora").clicked() {
+                            install = true;
+                        }
+                        if ui.button("Depois").clicked() {
+                            dismiss = true;
+                        }
+                    });
+                } else {
+                    ui.label(
+                        egui::RichText::new(message.clone().unwrap_or_default())
+                            .color(if failed {
+                                Color32::from_rgb(220, 90, 90)
+                            } else {
+                                palette.text
+                            })
+                            .size(FONT_12),
+                    );
+                    ui.add_space(10.0);
+                    if ui.button("Fechar").clicked() {
+                        dismiss = true;
+                    }
+                }
+            });
+
+        if install {
+            if let Some(release) = release {
+                self.updater.install(release);
+            }
+        }
+        if dismiss || !open {
+            self.update_prompt = false;
+            if let Some(release) = &self.updater.release {
+                self.update_dismissed = Some(release.tag.clone());
+            }
         }
     }
 }
@@ -2239,7 +2428,9 @@ impl eframe::App for PedradaApp {
         }
 
         self.main_window(ui);
-        self.stats_viewport(&ctx);
+        self.stats_window(&ctx);
+        self.poll_updater(&ctx);
+        self.update_window(&ctx);
 
         ctx.request_repaint_after(Duration::from_millis(50));
     }
@@ -2247,16 +2438,17 @@ impl eframe::App for PedradaApp {
 
 /// Abre a janela principal.
 pub fn run(initial_folder: Option<PathBuf>) -> eframe::Result {
+    let title = format!("Pedrada Player {APP_VERSION}");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([WINDOW_WIDTH, WINDOW_HEIGHT])
             .with_min_inner_size([WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT])
-            .with_title("Pedrada Player 2.0.1"),
+            .with_title(title.clone()),
         ..Default::default()
     };
 
     eframe::run_native(
-        "Pedrada Player 2.0.1",
+        &title,
         options,
         Box::new(move |cc| Ok(Box::new(PedradaApp::new(cc, initial_folder)))),
     )

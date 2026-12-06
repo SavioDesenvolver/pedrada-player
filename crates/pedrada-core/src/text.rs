@@ -85,6 +85,15 @@ pub fn format_duration_long(seconds: f64) -> String {
     }
 }
 
+/// Barra de texto do relatório de terminal, igual à do player Python.
+pub fn text_bar(value: f64, maximum: f64, width: usize) -> String {
+    if maximum <= 0.0 {
+        return "·".repeat(width);
+    }
+    let filled = ((width as f64 * value / maximum).round() as usize).clamp(0, width);
+    format!("{}{}", "█".repeat(filled), "·".repeat(width - filled))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,5 +140,17 @@ mod tests {
         assert_eq!(format_duration_long(30.0), "30 s");
         assert_eq!(format_duration_long(180.0), "3 min");
         assert_eq!(format_duration_long(7620.0), "2 h 07 min");
+    }
+
+    #[test]
+    fn text_bar_matches_player() {
+        assert_eq!(text_bar(30.0, 60.0, 10), "█████·····");
+        assert_eq!(text_bar(60.0, 60.0, 4), "████");
+        assert_eq!(text_bar(0.0, 60.0, 3), "···");
+        // Sem máximo conhecido, a barra fica toda apagada.
+        assert_eq!(text_bar(10.0, 0.0, 5), "·····");
+        // Valores fora da faixa não estouram a largura.
+        assert_eq!(text_bar(120.0, 60.0, 4), "████");
+        assert_eq!(text_bar(-5.0, 60.0, 4), "····");
     }
 }

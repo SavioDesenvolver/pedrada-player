@@ -8,6 +8,7 @@ mod config;
 mod cover;
 mod player;
 mod playlist;
+mod resample;
 mod scan;
 mod stats;
 mod text;
@@ -24,5 +25,5 @@ pub use stats::{
     AlbumStat, ArtistStat, DailyStat, GenreStat, HourStat, ListeningStats, RecentPlay,
     StatsSummary, TrackStat, WeekdayStat, WEEKDAY_NAMES,
 };
-pub use text::{format_duration_long, format_time, normalize_text, parse_filename};
+pub use text::{format_duration_long, format_time, normalize_text, parse_filename, text_bar};
 pub use track::{Cover, Track};

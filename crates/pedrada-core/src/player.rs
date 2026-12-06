@@ -17,9 +17,10 @@ use std::io::BufReader;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
+use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, SampleRate, Source};
 
 use crate::config::RepeatMode;
+use crate::resample::match_output_rate;
 use crate::Track;
 
 /// Eventos produzidos enquanto o motor avança sozinho.
@@ -95,6 +96,43 @@ impl Rng {
         debug_assert!(upper > 0);
         (self.next_u64() % upper as u64) as usize
     }
+}
+
+/// Regras de escolha da próxima faixa, separadas do estado para poderem ser
+/// consultadas sem avançar (ver [`Playback::peek_next`]).
+fn pick_with(
+    len: usize,
+    shuffle: bool,
+    repeat: RepeatMode,
+    mut rng: Rng,
+    current: usize,
+    natural: bool,
+) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    if natural && repeat == RepeatMode::One {
+        return Some(current);
+    }
+    if shuffle {
+        if len == 1 {
+            return Some(0);
+        }
+        // Sorteia entre as outras faixas, como o `random.choice` do Python.
+        let choice = rng.below(len - 1);
+        return Some(if choice >= current {
+            choice + 1
+        } else {
+            choice
+        });
+    }
+    if current + 1 < len {
+        return Some(current + 1);
+    }
+    if repeat == RepeatMode::All || !natural {
+        return Some(0);
+    }
+    None
 }
 
 /// Estado puro da fila de reprodução.
@@ -188,6 +226,16 @@ impl Playback {
         Some(index)
     }
 
+    /// Escolhe a próxima faixa sem avançar, como o `queue` do pygame.
+    ///
+    /// Serve para preparar a próxima faixa antes dela começar (por exemplo,
+    /// enviar a capa para o Discord com antecedência). O resultado é o mesmo
+    /// que a chamada seguinte de [`Self::next`] vai devolver.
+    pub fn peek_next(&self, natural: bool) -> Option<usize> {
+        let current = self.current?;
+        self.pick(current, natural)
+    }
+
     /// Escolhe a próxima faixa.
     ///
     /// `natural` é `true` no fim automático da faixa e `false` no botão
@@ -217,32 +265,15 @@ impl Playback {
         self.select(index)
     }
 
-    fn pick(&mut self, current: usize, natural: bool) -> Option<usize> {
-        if self.len == 0 {
-            return None;
-        }
-        if natural && self.repeat == RepeatMode::One {
-            return Some(current);
-        }
-        if self.shuffle {
-            if self.len == 1 {
-                return Some(0);
-            }
-            // Sorteia entre as outras faixas, como o `random.choice` do Python.
-            let choice = self.rng.below(self.len - 1);
-            return Some(if choice >= current {
-                choice + 1
-            } else {
-                choice
-            });
-        }
-        if current + 1 < self.len {
-            return Some(current + 1);
-        }
-        if self.repeat == RepeatMode::All || !natural {
-            return Some(0);
-        }
-        None
+    fn pick(&self, current: usize, natural: bool) -> Option<usize> {
+        pick_with(
+            self.len,
+            self.shuffle,
+            self.repeat,
+            self.rng.clone(),
+            current,
+            natural,
+        )
     }
 
     fn remember(&mut self, index: usize) {
@@ -254,7 +285,8 @@ impl Playback {
 }
 
 /// Motor de áudio: mantém um único [`Player`] do `rodio` e troca a fonte a
-/// cada faixa. O dispositivo fica vivo enquanto o motor existir.
+/// cada faixa. O dispositivo fica vivo enquanto o motor existir, e é reaberto
+/// na taxa nativa de cada faixa quando o dispositivo aceita essa taxa.
 pub struct AudioEngine {
     _device: MixerDeviceSink,
     player: Player,
@@ -263,6 +295,8 @@ pub struct AudioEngine {
     volume: u8,
     paused: bool,
     active: bool,
+    /// Taxa de amostragem atualmente aberta na saída.
+    sink_rate: u32,
 }
 
 impl AudioEngine {
@@ -282,7 +316,7 @@ impl AudioEngine {
         playback.set_shuffle(shuffle);
         playback.set_repeat(repeat);
 
-        let engine = Self {
+        let mut engine = Self {
             _device: device,
             player,
             playback,
@@ -290,7 +324,9 @@ impl AudioEngine {
             volume: volume.min(100),
             paused: false,
             active: false,
+            sink_rate: 0,
         };
+        engine.sink_rate = engine._device.config().sample_rate().get();
         engine.apply_volume();
         Ok(engine)
     }
@@ -462,6 +498,13 @@ impl AudioEngine {
 
         let source = decode(&path)?;
 
+        // Abre a saída na taxa nativa da faixa quando o dispositivo aceita;
+        // se não aceitar, ressampla com filtro sinc em vez do conversor
+        // linear do rodio (ver `match_output_rate`).
+        self.ensure_sink_rate(source.sample_rate().get());
+        let sink_rate = SampleRate::new(self.sink_rate).unwrap_or_else(|| source.sample_rate());
+        let source = match_output_rate(source, sink_rate);
+
         // `stop` limpa a fila; `append` + `play` garante que a nova faixa
         // comece do zero mesmo se a anterior estava pausada.
         self.player.stop();
@@ -473,6 +516,31 @@ impl AudioEngine {
         self.active = true;
         self.apply_volume();
         Ok(())
+    }
+
+    /// Garante que a saída esteja aberta na taxa informada.
+    ///
+    /// Tocar na taxa nativa do arquivo deixa o caminho de áudio transparente,
+    /// igual ao ffplay. Quando o dispositivo não aceita a taxa (comum no
+    /// Windows em modo compartilhado), o builder recua para uma configuração
+    /// suportada e a diferença fica por conta do filtro sinc. Se nem a
+    /// reabertura for possível, mantém o dispositivo já aberto.
+    fn ensure_sink_rate(&mut self, rate: u32) {
+        if self.sink_rate == rate {
+            return;
+        }
+        let Some(rate) = SampleRate::new(rate) else {
+            return;
+        };
+        let opened = DeviceSinkBuilder::from_default_device()
+            .and_then(|builder| builder.with_sample_rate(rate).open_sink_or_fallback());
+        if let Ok(mut sink) = opened {
+            sink.log_on_drop(false);
+            self.sink_rate = sink.config().sample_rate().get();
+            self.player = Player::connect_new(sink.mixer());
+            self._device = sink;
+            self.apply_volume();
+        }
     }
 
     fn stop_at_end(&mut self) {
@@ -595,6 +663,32 @@ mod tests {
         let mut playback = Playback::new(3);
         playback.select(0);
         assert_eq!(playback.previous(), Some(2));
+    }
+
+    #[test]
+    fn peek_next_does_not_advance() {
+        let mut playback = Playback::with_seed(5, 42);
+        playback.set_shuffle(true);
+        playback.select(2);
+
+        let peeked = playback.peek_next(true);
+        assert_eq!(peeked, playback.peek_next(true));
+        assert_eq!(playback.current(), Some(2));
+        assert_eq!(playback.next(true), peeked);
+    }
+
+    #[test]
+    fn peek_next_follows_the_sequential_order() {
+        let mut playback = Playback::new(3);
+        playback.select(0);
+        assert_eq!(playback.peek_next(true), Some(1));
+        assert_eq!(playback.peek_next(false), Some(1));
+        assert_eq!(playback.current(), Some(0));
+    }
+
+    #[test]
+    fn peek_next_is_none_without_a_current_track() {
+        assert_eq!(Playback::new(3).peek_next(true), None);
     }
 
     #[test]
