@@ -2429,7 +2429,7 @@ checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
 name = "pedrada-app"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "chrono",
  "eframe",
@@ -2447,7 +2447,7 @@ dependencies = [
 
 [[package]]
 name = "pedrada-core"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "chrono",
  "lofty",

@@ -11,7 +11,10 @@ use crate::text::parse_filename;
 use crate::track::{Cover, Track};
 
 /// Extensões reconhecidas pelo player.
-pub const AUDIO_EXTENSIONS: &[&str] = &["mp3", "m4a", "wav", "ogg", "flac", "opus"];
+///
+/// Opus fica de fora porque o rodio/symphonia ainda não traz um decodificador
+/// Opus: listar `.opus` só levaria a um erro na hora de tocar.
+pub const AUDIO_EXTENSIONS: &[&str] = &["mp3", "m4a", "wav", "ogg", "flac"];
 
 /// Lê uma faixa usando as tags quando disponíveis e o nome do arquivo como fallback.
 pub fn read_track(path: impl AsRef<Path>) -> Track {
@@ -176,6 +179,7 @@ mod tests {
         touch(&root.path().join("01 - Primeira - Artista.mp3"));
         touch(&root.path().join("02 - Segunda - Artista.mp3"));
         touch(&root.path().join("Album B/01 - Terceira - Outro.flac"));
+        touch(&root.path().join("Album B/02 - Opus - Sem codec.opus"));
         touch(&root.path().join(".oculta/01 - Oculta - Ninguem.mp3"));
         touch(&root.path().join("notas.txt"));
 

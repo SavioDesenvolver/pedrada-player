@@ -448,9 +448,9 @@ impl AudioEngine {
     pub fn seek(&self, position: Duration) -> AudioResult<()> {
         let duration = self
             .current_track()
-            .map(|track| Duration::from_secs_f64(track.duration.max(0.0)))
+            .map(|track| track.duration)
             .unwrap_or_default();
-        let target = position.min(duration);
+        let target = clamp_to_duration(position, duration);
         self.player
             .try_seek(target)
             .map_err(|error| AudioError::Seek(error.to_string()))
@@ -460,7 +460,7 @@ impl AudioEngine {
     pub fn position(&self) -> Duration {
         let position = self.player.get_pos();
         match self.current_track() {
-            Some(track) => position.min(Duration::from_secs_f64(track.duration.max(0.0))),
+            Some(track) => clamp_to_duration(position, track.duration),
             None => position,
         }
     }
@@ -551,6 +551,18 @@ impl AudioEngine {
 
     fn apply_volume(&self) {
         self.player.set_volume(f32::from(self.volume) / 100.0);
+    }
+}
+
+/// Limita uma posição à duração da faixa somente quando ela é conhecida.
+///
+/// Arquivos sem metadados de duração reportam `0.0`; nesse caso a posição do
+/// decodificador não pode ser zerada (isso travaria a barra de progresso).
+fn clamp_to_duration(position: Duration, duration: f64) -> Duration {
+    if duration > 0.0 {
+        position.min(Duration::from_secs_f64(duration))
+    } else {
+        position
     }
 }
 
@@ -700,6 +712,22 @@ mod tests {
             playback.select(0);
         }
         assert!(playback.history.len() <= 200);
+    }
+
+    #[test]
+    fn clamps_positions_only_when_duration_is_known() {
+        assert_eq!(
+            clamp_to_duration(Duration::from_secs(90), 60.0),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            clamp_to_duration(Duration::from_secs(90), 0.0),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            clamp_to_duration(Duration::from_secs(30), 60.0),
+            Duration::from_secs(30)
+        );
     }
 
     #[test]

@@ -219,6 +219,8 @@ impl ListeningStats {
 
     /// Agrega o histórico. `None` significa todo o período.
     pub fn summary(&self, days: Option<u32>) -> rusqlite::Result<StatsSummary> {
+        // `--days 0` é tratado como "todo o período" (o mesmo que o Python).
+        let days = days.filter(|days| *days > 0);
         let cutoff = cutoff_timestamp(days);
         let (plays, seconds, tracks, first_at, last_at): (i64, f64, i64, Option<f64>, Option<f64>) =
             self.conn.query_row(
@@ -577,6 +579,10 @@ mod tests {
         assert!(summary.peak_hour.is_some());
         assert!(summary.peak_weekday.is_some());
         assert_eq!(summary.daily.len(), 14);
+
+        let zero_days = stats.summary(Some(0)).unwrap();
+        assert_eq!(zero_days.period_days, None);
+        assert_eq!(zero_days.plays, 1);
     }
 
     #[test]

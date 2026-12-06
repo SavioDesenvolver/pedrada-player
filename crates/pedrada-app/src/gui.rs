@@ -542,6 +542,7 @@ impl PedradaApp {
                 self.begin_stats(index);
                 self.last_position = 0.0;
                 self.update_rpc();
+                self.prewarm_next_cover();
             }
             Ok(None) => {}
             Err(error) => self.audio_error = Some(error.to_string()),
@@ -563,6 +564,7 @@ impl PedradaApp {
                 self.begin_stats(index);
                 self.last_position = 0.0;
                 self.update_rpc();
+                self.prewarm_next_cover();
             }
             Ok(None) => {}
             Err(error) => self.audio_error = Some(error.to_string()),
@@ -1688,6 +1690,13 @@ impl PedradaApp {
             ctx.request_repaint();
         }
         if let Some(outcome) = self.updater.take_outcome() {
+            // `restart_after` encerra o processo com `exit`, que não executa
+            // `on_exit`; grava a sessão de audição antes de sair.
+            if std::env::var_os("PEDRADA_UPDATE_NO_RESTART").is_none() {
+                let completed = self.track_completed();
+                self.finish_stats(completed);
+                self.save_config();
+            }
             updater::restart_after(outcome);
         }
         if let Some(release) = &self.updater.release {
@@ -2433,6 +2442,17 @@ impl eframe::App for PedradaApp {
         self.update_window(&ctx);
 
         ctx.request_repaint_after(Duration::from_millis(50));
+    }
+
+    /// Finaliza a sessão de audição em aberto ao fechar a janela.
+    ///
+    /// Sem isso, os últimos segundos (e o `ended_at` da faixa) só seriam
+    /// gravados na próxima abertura ou depois de 15 s de escuta.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let completed = self.track_completed();
+        self.finish_stats(completed);
+        self.save_config();
+        self.discord.set_activity(None);
     }
 }
 

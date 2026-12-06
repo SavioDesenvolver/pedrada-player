@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -360,6 +360,122 @@ fn target_executable() -> Result<PathBuf, UpdateError> {
     env::current_exe().map_err(|error| UpdateError::Io(error.to_string()))
 }
 
+/// Nome de arquivo seguro para o download.
+///
+/// O nome vem do JSON da release, portanto não é confiável: remove diretórios,
+/// troca caracteres especiais e evita nomes de dispositivo do Windows
+/// (`CON`, `NUL`, `COM1`…), que não podem ser criados como arquivo comum.
+fn safe_file_name(name: &str) -> String {
+    let base = name
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or("pedrada-player");
+
+    let mut safe: String = base
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | '_') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+
+    while safe.starts_with('.') {
+        safe.remove(0);
+    }
+    if safe.is_empty() {
+        safe = if base.to_ascii_lowercase().ends_with(".exe") {
+            "pedrada-player.exe".to_string()
+        } else {
+            "pedrada-player".to_string()
+        };
+    }
+
+    let stem = safe
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit());
+    if reserved {
+        safe.insert_str(0, "pedrada-player-");
+    }
+
+    // Mantém folga para o caminho temporário e o sufixo `.sha256`.
+    if safe.len() > 120 {
+        safe.truncate(120);
+    }
+    safe
+}
+
+/// Remove o sufixo que o Linux acrescenta quando o executável foi substituído.
+///
+/// Depois de um `rename` sobre o binário em uso, `/proc/self/exe` aponta para o
+/// inode antigo e `current_exe()` devolve o caminho com `" (deleted)"`. Sem
+/// remover esse sufixo, o reinício após a atualização falha.
+fn strip_deleted_suffix(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    match text.strip_suffix(" (deleted)") {
+        Some(original) => PathBuf::from(original),
+        None => path.to_path_buf(),
+    }
+}
+
+/// Executável que deve ser aberto depois da atualização.
+fn executable_for_restart() -> Option<PathBuf> {
+    if let Some(path) = env::var_os("PEDRADA_UPDATE_TARGET") {
+        let path = strip_deleted_suffix(Path::new(&path));
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+
+    let current = env::current_exe().ok()?;
+    let current = strip_deleted_suffix(&current);
+    current.is_file().then_some(current)
+}
+
+/// Limpa restos de atualizações antigas na pasta temporária.
+///
+/// Só remove entradas com o prefixo do atualizador e com mais de um dia, para
+/// nunca apagar um download em andamento.
+fn cleanup_stale_update_entries() {
+    let Ok(entries) = fs::read_dir(env::temp_dir()) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with("pedrada-player-update-") {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age > Duration::from_secs(24 * 60 * 60));
+        if !stale {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            let _ = fs::remove_dir_all(&path);
+        } else {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
 /// Baixa o binário para `destination` e devolve o SHA-256 em hexadecimal.
 fn download(
     client: &reqwest::blocking::Client,
@@ -443,15 +559,14 @@ pub fn install(release: &Release) -> Result<InstallOutcome, UpdateError> {
         .asset()
         .ok_or_else(|| UpdateError::NoAsset(platform_label()))?;
     let target = target_executable()?;
-    let directory = env::temp_dir().join(format!("pedrada-player-update-{}", std::process::id()));
-    fs::create_dir_all(&directory)?;
-    let file_name = asset
-        .name
-        .rsplit(['/', '\\'])
-        .next()
-        .filter(|name| !name.is_empty())
-        .unwrap_or("pedrada-player");
-    let downloaded = directory.join(file_name);
+    cleanup_stale_update_entries();
+
+    // `tempfile` cria uma pasta imprevisível e já livre, evitando que outro
+    // processo prepare um link simbólico no caminho de download.
+    let directory = tempfile::Builder::new()
+        .prefix("pedrada-player-update-")
+        .tempdir()?;
+    let downloaded = directory.path().join(safe_file_name(&asset.name));
 
     let client = http_client(DOWNLOAD_TIMEOUT)?;
     let actual = download(&client, asset, &downloaded)?;
@@ -461,6 +576,12 @@ pub fn install(release: &Release) -> Result<InstallOutcome, UpdateError> {
     }
 
     install_file(&downloaded, &target)?;
+    #[cfg(windows)]
+    {
+        // O script assíncrono ainda vai mover o arquivo; a pasta só pode ser
+        // apagada pelo próprio script depois da troca.
+        let _ = directory.keep();
+    }
     Ok(if cfg!(windows) {
         InstallOutcome::Scheduled
     } else {
@@ -488,8 +609,29 @@ fn install_file(downloaded: &Path, target: &Path) -> Result<(), UpdateError> {
 }
 
 #[cfg(windows)]
+fn batch_value(path: &Path) -> Result<String, UpdateError> {
+    let text = path.to_string_lossy();
+    if text.contains(['\r', '\n', '"']) {
+        return Err(UpdateError::Install(format!(
+            "caminho inválido para o script de atualização: {}",
+            path.display()
+        )));
+    }
+    // Em um arquivo .cmd, `%%` produz um `%` literal; sem isso um diretório
+    // como `C:\100% pronto` seria interpretado como variável de ambiente.
+    Ok(text.replace('%', "%%"))
+}
+
+#[cfg(windows)]
 fn install_file(downloaded: &Path, target: &Path) -> Result<(), UpdateError> {
     let script = env::temp_dir().join(format!("pedrada-player-update-{}.cmd", std::process::id()));
+    let source = batch_value(downloaded)?;
+    let target_value = batch_value(target)?;
+    let directory = downloaded
+        .parent()
+        .map(batch_value)
+        .transpose()?
+        .unwrap_or_default();
     let script_body = format!(
         "@echo off\r\n\
          setlocal\r\n\
@@ -505,11 +647,19 @@ fn install_file(downloaded: &Path, target: &Path) -> Result<(), UpdateError> {
          goto wait\r\n\
          :apply\r\n\
          move /y \"%SOURCE%\" \"%TARGET%\" >nul\r\n\
+         if errorlevel 1 goto failed\r\n\
          start \"\" \"%TARGET%\"\r\n\
+         goto cleanup\r\n\
+         :failed\r\n\
+         rem Sem permissão para trocar: reabre a versão atual.\r\n\
+         start \"\" \"%TARGET%\"\r\n\
+         :cleanup\r\n\
+         rmdir /s /q \"{directory}\" >nul 2>nul\r\n\
          del \"%~f0\"\r\n",
-        source = downloaded.display(),
-        target = target.display(),
-        pid = std::process::id()
+        source = source,
+        target = target_value,
+        pid = std::process::id(),
+        directory = directory,
     );
     fs::write(&script, script_body)?;
 
@@ -536,7 +686,7 @@ pub fn restart_after(outcome: InstallOutcome) {
     match outcome {
         InstallOutcome::Scheduled => std::process::exit(0),
         InstallOutcome::Replaced => {
-            if let Ok(executable) = env::current_exe() {
+            if let Some(executable) = executable_for_restart() {
                 let _ = Command::new(executable)
                     .args(env::args_os().skip(1))
                     .spawn();
@@ -566,7 +716,7 @@ pub struct Updater {
     pub release: Option<Release>,
     /// Mensagem para mostrar ao usuário.
     pub message: Option<String>,
-    /// `true` enquanto baixa ou instala.
+    /// `true` enquanto baixa, instala ou verifica em segundo plano.
     pub busy: bool,
     /// `true` quando a última operação falhou.
     pub failed: bool,
@@ -580,18 +730,19 @@ impl Updater {
     /// Cria o estado e dispara a verificação automática em segundo plano.
     pub fn new() -> Self {
         let (sender, receiver) = mpsc::channel();
+        let auto_check = env::var_os("PEDRADA_DISABLE_UPDATE_CHECK").is_none();
         let updater = Self {
             sender: sender.clone(),
             receiver,
             release: None,
-            message: None,
-            busy: false,
+            message: auto_check.then(|| "Verificando atualizações…".to_string()),
+            busy: auto_check,
             failed: false,
             outcome: None,
             notify_failure: false,
         };
 
-        if env::var_os("PEDRADA_DISABLE_UPDATE_CHECK").is_none() {
+        if auto_check {
             spawn_check(sender);
         }
         updater
@@ -599,6 +750,11 @@ impl Updater {
 
     /// Verificação manual, com mensagem mesmo quando não há atualização.
     pub fn check_now(&mut self) {
+        // Evita duas consultas concorrentes: uma automática ao abrir e outra
+        // disparada pelo botão antes dela terminar.
+        if self.busy {
+            return;
+        }
         self.busy = true;
         self.failed = false;
         self.message = Some("Verificando atualizações…".to_string());
@@ -608,6 +764,9 @@ impl Updater {
 
     /// Dispara o download/instalação da release encontrada.
     pub fn install(&mut self, release: Release) {
+        if self.busy {
+            return;
+        }
         self.busy = true;
         self.failed = false;
         self.outcome = None;
@@ -633,6 +792,7 @@ impl Updater {
             match event {
                 UpdateEvent::Checked(Ok(Some(release))) => {
                     self.busy = false;
+                    self.notify_failure = false;
                     self.message = Some(format!("Versão {} disponível.", release.tag));
                     self.release = Some(release);
                     self.failed = false;
@@ -660,6 +820,7 @@ impl Updater {
                     self.busy = false;
                     self.release = None;
                     self.failed = false;
+                    self.notify_failure = false;
                     self.outcome = Some(outcome);
                     self.message = Some(format!("Atualizado para {version}."));
                 }
@@ -669,6 +830,7 @@ impl Updater {
                 } => {
                     self.busy = false;
                     self.failed = true;
+                    self.notify_failure = false;
                     self.message = Some(format!("Falha ao atualizar para {version}: {error}"));
                 }
             }
@@ -827,5 +989,41 @@ mod tests {
             Err(UpdateError::ChecksumMismatch { .. })
         ));
         assert!(verify_checksum(&expected, &expected.to_uppercase()).is_ok());
+    }
+
+    #[test]
+    fn sanitizes_asset_names_before_downloading() {
+        assert_eq!(
+            safe_file_name("pedrada-player-linux-x86_64"),
+            "pedrada-player-linux-x86_64"
+        );
+        assert_eq!(safe_file_name("../../etc/pedrada player"), "pedrada_player");
+        assert_eq!(safe_file_name("..\\..\\Windows\\evil.exe"), "evil.exe");
+        assert_eq!(safe_file_name("CON"), "pedrada-player-CON");
+        assert_eq!(safe_file_name("com1.exe"), "pedrada-player-com1.exe");
+        assert_eq!(safe_file_name("..."), "pedrada-player");
+        assert_eq!(safe_file_name("nome?.exe"), "nome_.exe");
+    }
+
+    #[test]
+    fn strips_the_linux_deleted_suffix_before_restarting() {
+        assert_eq!(
+            strip_deleted_suffix(Path::new("/opt/pedrada-player (deleted)")),
+            PathBuf::from("/opt/pedrada-player")
+        );
+        assert_eq!(
+            strip_deleted_suffix(Path::new("/opt/pedrada-player")),
+            PathBuf::from("/opt/pedrada-player")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn escapes_percent_signs_in_batch_paths() {
+        assert_eq!(
+            batch_value(Path::new(r"C:\100% pronto\app.exe")).unwrap(),
+            r"C:\100%% pronto\app.exe"
+        );
+        assert!(batch_value(Path::new("C:\\linha\nquebrada")).is_err());
     }
 }

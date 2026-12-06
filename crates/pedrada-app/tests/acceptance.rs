@@ -391,6 +391,21 @@ fn no_recursive_option_limits_depth() {
 }
 
 #[test]
+fn no_recursive_option_still_finds_root_tracks() {
+    let fixture = Fixture::new();
+    let output = app()
+        .arg(fixture.root().join("single"))
+        .arg("--no-recursive")
+        .output()
+        .expect("executar varredura não recursiva com faixa na raiz");
+    assert_success(&output);
+    let output = text(&output);
+
+    assert!(output.contains("Faixas: 1"), "{output}");
+    assert!(output.contains("Solta"), "{output}");
+}
+
+#[test]
 fn json_listing_is_valid_and_complete() {
     let fixture = Fixture::new();
     let output = app()

@@ -313,7 +313,7 @@ pedrada-player/
 │       │   ├── main.rs         # CLI e ponto de entrada
 │       │   └── updater.rs      # atualização via GitHub Releases
 │       └── tests/
-│           └── acceptance.rs   # 12 testes de aceitação do binário
+│           └── acceptance.rs   # 13 testes de aceitação do binário
 ├── python/                     # versão Python original (referência)
 ├── docs/                       # capturas de tela
 └── .github/workflows/          # CI e publicação de releases
@@ -331,7 +331,7 @@ cuida da GUI, do Discord, da CLI e do atualizador.
 # todos os testes do workspace
 cargo test --workspace
 
-# somente a bateria de aceitação (12 testes do binário real)
+# somente a bateria de aceitação (13 testes do binário real)
 cargo test -p pedrada-app --test acceptance
 
 # formatação e lints
