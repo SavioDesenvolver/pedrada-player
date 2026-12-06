@@ -2,6 +2,7 @@ use std::env;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -15,6 +16,38 @@ mod gui;
 mod updater;
 
 pub(crate) const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Marcado pelo tratador de Ctrl+C para encerrar o `--play` com limpeza.
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+fn install_interrupt_handler() {
+    extern "C" fn handle(_signal: libc::c_int) {
+        INTERRUPTED.store(true, Ordering::SeqCst);
+    }
+
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        // `signal` basta para um app de terminal; o tratador só troca um
+        // atômico, operação segura dentro de um sinal.
+        unsafe {
+            libc::signal(signal, handle as *const () as libc::sighandler_t);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn install_interrupt_handler() {
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+
+    unsafe extern "system" fn handle(_event: u32) -> i32 {
+        INTERRUPTED.store(true, Ordering::SeqCst);
+        1
+    }
+
+    unsafe {
+        SetConsoleCtrlHandler(Some(handle), 1);
+    }
+}
 
 struct FolderOptions {
     recursive: bool,
@@ -548,8 +581,17 @@ fn play_playlist(playlist: Playlist, options: &FolderOptions) {
     );
     print_now_playing(&engine);
 
+    install_interrupt_handler();
     let mut last_position = 0.0;
     loop {
+        if INTERRUPTED.load(Ordering::Relaxed) {
+            if let Some(stats) = stats.as_mut() {
+                let _ = stats.finish(false);
+            }
+            println!("\nInterrompido. Estatísticas salvas.");
+            break;
+        }
+
         if let Some(event) = engine.update() {
             println!();
             if let Some(stats) = stats.as_mut() {

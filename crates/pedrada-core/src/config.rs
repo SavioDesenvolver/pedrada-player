@@ -45,6 +45,8 @@ pub struct Config {
     pub volume: u8,
     pub shuffle: bool,
     pub repeat: RepeatMode,
+    /// Versão que o usuário escolheu não instalar (aviso automático silenciado).
+    pub ignored_version: Option<String>,
 }
 
 impl Default for Config {
@@ -54,6 +56,7 @@ impl Default for Config {
             volume: 80,
             shuffle: false,
             repeat: RepeatMode::Off,
+            ignored_version: None,
         }
     }
 }
@@ -65,6 +68,10 @@ impl Config {
         if !THEME_NAMES.contains(&self.theme.as_str()) {
             self.theme = "Pedra".to_string();
         }
+        self.ignored_version = self
+            .ignored_version
+            .map(|version| version.trim().to_string())
+            .filter(|version| !version.is_empty());
         self
     }
 
@@ -151,6 +158,7 @@ mod tests {
         assert_eq!(config.volume, 80);
         assert!(!config.shuffle);
         assert_eq!(config.repeat, RepeatMode::Off);
+        assert_eq!(config.ignored_version, None);
     }
 
     #[test]
@@ -188,6 +196,7 @@ mod tests {
             volume: 55,
             shuffle: true,
             repeat: RepeatMode::All,
+            ignored_version: Some("v2.2.0".to_string()),
         };
 
         config.save(&path).unwrap();
@@ -195,5 +204,16 @@ mod tests {
 
         assert_eq!(loaded, config);
         assert!(path.exists());
+    }
+
+    #[test]
+    fn normalizes_an_empty_ignored_version() {
+        let config = Config {
+            ignored_version: Some("   ".to_string()),
+            ..Config::default()
+        }
+        .normalized();
+
+        assert_eq!(config.ignored_version, None);
     }
 }

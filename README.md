@@ -58,22 +58,28 @@
   a saída não aceita a taxa, a conversão usa um filtro **sinc polifásico**
   (`rubato`), preservando os agudos — o conversor embutido do `rodio` interpola
   linearmente e perde qualidade.
-- 📂 **Varredura recursiva** de pastas, agrupando a biblioteca por diretório.
+- 📂 **Varredura recursiva** de pastas, agrupando a biblioteca por diretório. A
+  leitura acontece em segundo plano, sem travar a janela em bibliotecas grandes.
 - 🎨 **Interface moderna** em `eframe`/`egui`, com capa em destaque e cor de acento
   extraída da própria arte.
 - 💿 **Metadados e capas** embutidas (ID3, Vorbis, MP4) via `lofty`, com capas
   locais (`cover.jpg`, `folder.jpg`, `cover.png`).
 - 🔎 **Busca e filtro** por título, artista ou álbum, sem diferenciar acentos e
   maiúsculas.
-- 🔀 **Aleatório e repetição** (desligada, tudo ou uma faixa).
+- 🔀 **Aleatório de verdade e repetição** (desligada, tudo ou uma faixa); o sorteio
+  avança o gerador a cada faixa e passa por toda a biblioteca.
 - 🟣 **Discord Rich Presence** com título, artista, álbum, capa, tempo e botão de
   origem; a capa da próxima faixa é enviada com antecedência.
-- ☁️ **Capas no Discord** via Litterbox (72h) ou host público próprio.
+- ☁️ **Capas no Discord** via Litterbox (72h) ou host público próprio, com
+  renovação automática antes de a URL expirar e limpeza do cache local.
 - 📊 **Estatísticas em SQLite**: tempo ouvido, músicas, artistas, álbuns, gêneros,
-  horários, dias da semana, histórico e filtros de 7/30 dias ou tudo.
-- 🖥️ **Modo de terminal** com relatório completo e saída em JSON.
-- 🔄 **Atualização automática**: verifica as releases do GitHub, baixa o binário da
-  plataforma, confere o SHA-256 e se atualiza — no Linux e no Windows.
+  horários, dias da semana, histórico e filtros de 7/30 dias ou tudo. O banco
+  suporta mais de uma instância do player aberta ao mesmo tempo.
+- 🖥️ **Modo de terminal** com relatório completo e saída em JSON; o `--play`
+  encerra com `Ctrl+C` salvando a sessão de audição.
+- 🔄 **Atualização automática**: verifica as releases do GitHub ao abrir e
+  periodicamente, mostra o progresso do download, confere o SHA-256 e se atualiza —
+  no Linux e no Windows.
 - 🔒 **Privacidade**: áudio e histórico ficam só na sua máquina; apenas a capa JPEG
   vai para a internet, e somente para aparecer no Discord.
 
@@ -183,12 +189,15 @@ O app consulta `releases/latest` no repositório
 [`SavioDesenvolver/pedrada-player`](https://github.com/SavioDesenvolver/pedrada-player)
 e compara a versão publicada com a compilada:
 
-1. **Ao abrir a interface**, a verificação acontece em segundo plano. Se houver
-   versão nova, aparece uma janela com as notas e os botões **Atualizar agora** e
-   **Depois**.
-2. No painel **Status**, o botão **⟳ Verificar atualização** força uma nova
+1. **Ao abrir a interface**, a verificação acontece em segundo plano e, em sessões
+   longas, é repetida a cada 6 horas. Se houver versão nova, aparece uma janela com
+   as notas, o progresso do download e os botões **Atualizar agora**, **Ignorar
+   esta versão** e **Depois**.
+2. **Ignorar esta versão** grava a escolha em `config.json`; o aviso automático não
+   volta para aquela tag (a verificação manual continua mostrando).
+3. No painel **Status**, o botão **⟳ Verificar atualização** força uma nova
    consulta e mostra o resultado.
-3. Pelo terminal: `pedrada-app --check-update` ou `pedrada-app --update`.
+4. Pelo terminal: `pedrada-app --check-update` ou `pedrada-app --update`.
 
 O download escolhe o binário da plataforma (`pedrada-player-linux-x86_64` ou
 `pedrada-player-windows-x86_64.exe`), confere o arquivo `.sha256` publicado na
@@ -262,8 +271,9 @@ protocolo IPC é falado diretamente (socket Unix no Linux/macOS, named pipe no
 Windows), sem dependência de RPC externa.
 
 As capas são exportadas em JPEG 512×512 para
-`~/.cache/pedrada-player/discord-covers` e enviadas ao **Litterbox** (72h). Para
-usar um host próprio:
+`~/.cache/pedrada-player/discord-covers` e enviadas ao **Litterbox** (72h). A URL
+pública é renovada automaticamente pouco antes de expirar, e arquivos de capa sem
+uso há mais de 30 dias são removidos. Para usar um host próprio:
 
 ```bash
 export PEDRADA_COVER_BASE_URL="https://seu-host.com/capas"
@@ -340,9 +350,11 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 A bateria cobre varredura recursiva, busca sem acentos, JSON, estatísticas totais
-e por período, migração de bancos antigos, verificação de versão, download com
-checksum, instalação do binário e rejeição de arquivo corrompido. O teste de
-atualização sobe um servidor HTTP local e não acessa a internet.
+e por período, migração de bancos antigos, concorrência de instâncias no SQLite,
+avanço do modo aleatório, cache/TTL das capas do Discord, verificação de versão,
+progresso de download, checksum, instalação do binário e rejeição de arquivo
+corrompido. O teste de atualização sobe um servidor HTTP local e não acessa a
+internet.
 
 ---
 

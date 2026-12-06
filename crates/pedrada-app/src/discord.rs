@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -29,6 +29,12 @@ const CLIENT_ID: &str = "1539644081871917169";
 const UPLOAD_URL: &str = "https://litterbox.catbox.moe/resources/internals/api.php";
 const OP_HANDSHAKE: u32 = 0;
 const OP_FRAME: u32 = 1;
+/// O Litterbox apaga o arquivo em 72 h; renova um pouco antes para o Discord
+/// nunca receber uma URL já expirada.
+const COVER_URL_TTL: Duration = Duration::from_secs(71 * 60 * 60);
+/// Capas locais são reaproveitadas entre execuções; limpa só o que ficou muito
+/// tempo parado para não crescer sem limite.
+const COVER_FILE_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 fn activity_name() -> String {
     env::var("PEDRADA_DISCORD_ACTIVITY_NAME")
@@ -469,14 +475,45 @@ impl Connection {
 
     fn read_exact(&mut self, mut data: &mut [u8]) -> io::Result<()> {
         use windows_sys::Win32::Storage::FileSystem::ReadFile;
+        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 
+        // Pipe nomeado do Windows não tem timeout nativo; espera os dados
+        // chegarem com sondagens curtas para o handshake nunca travar a
+        // thread do Discord indefinidamente.
+        let deadline = Instant::now() + Duration::from_secs(5);
         while !data.is_empty() {
+            let mut available = 0u32;
+            let ok = unsafe {
+                PeekNamedPipe(
+                    self.handle,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut available,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if available == 0 {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "o Discord não respondeu ao handshake",
+                    ));
+                }
+                thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+
+            let to_read = (data.len() as u32).min(available);
             let mut read = 0u32;
             let ok = unsafe {
                 ReadFile(
                     self.handle,
                     data.as_mut_ptr(),
-                    data.len() as u32,
+                    to_read,
                     &mut read,
                     std::ptr::null_mut(),
                 )
@@ -499,16 +536,29 @@ impl Drop for Connection {
     }
 }
 
+/// URL pública já enviada e o instante do envio (para respeitar o TTL).
+#[derive(Debug, Clone)]
+struct CachedCover {
+    url: String,
+    uploaded: Instant,
+}
+
 /// Envia capas para o Litterbox em segundo plano e guarda as URLs em memória,
 /// como o `CoverUploader` do Python.
 pub struct CoverUploader {
-    cache: Arc<Mutex<HashMap<String, String>>>,
+    cache: Arc<Mutex<HashMap<String, CachedCover>>>,
     pending: Arc<Mutex<HashSet<String>>>,
     ready: Sender<String>,
 }
 
 impl CoverUploader {
     pub fn new() -> (Self, Receiver<String>) {
+        // A limpeza varre a pasta de capas; roda fora da thread da interface.
+        thread::Builder::new()
+            .name("cover-cache-cleanup".to_string())
+            .spawn(|| cleanup_cover_cache(COVER_FILE_MAX_AGE))
+            .ok();
+
         let (ready, receiver) = mpsc::channel();
         (
             Self {
@@ -521,10 +571,18 @@ impl CoverUploader {
     }
 
     pub fn get(&self, name: &str) -> Option<String> {
-        self.cache
-            .lock()
-            .ok()
-            .and_then(|cache| cache.get(name).cloned())
+        let Ok(mut cache) = self.cache.lock() else {
+            return None;
+        };
+        match cache.get(name) {
+            Some(entry) if entry.uploaded.elapsed() < COVER_URL_TTL => Some(entry.url.clone()),
+            Some(_) => {
+                // URL expirada: descarta para que um novo envio seja agendado.
+                cache.remove(name);
+                None
+            }
+            None => None,
+        }
     }
 
     /// Agenda o envio; chamadas repetidas para a mesma capa são ignoradas.
@@ -551,12 +609,45 @@ impl CoverUploader {
                 }
                 if let Some(url) = url {
                     if let Ok(mut cache) = cache.lock() {
-                        cache.insert(name.clone(), url);
+                        cache.insert(
+                            name.clone(),
+                            CachedCover {
+                                url,
+                                uploaded: Instant::now(),
+                            },
+                        );
                     }
                     let _ = ready.send(name);
                 }
             })
             .ok();
+    }
+}
+
+/// Remove capas exportadas que não são usadas há `max_age`.
+fn cleanup_cover_cache(max_age: Duration) {
+    cleanup_cover_cache_in(&cover_cache_dir(), max_age);
+}
+
+fn cleanup_cover_cache_in(directory: &Path, max_age: Duration) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("jpg") {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age > max_age);
+        if stale {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
@@ -677,6 +768,60 @@ mod tests {
 
         // A segunda chamada reaproveita o arquivo existente.
         assert_eq!(export_cover(&track).as_deref(), Some(name.as_str()));
+    }
+
+    #[test]
+    fn expired_cover_urls_are_discarded() {
+        let (uploader, _ready) = CoverUploader::new();
+        {
+            let mut cache = uploader.cache.lock().unwrap();
+            cache.insert(
+                "velha.jpg".to_string(),
+                CachedCover {
+                    url: "https://exemplo/velha.jpg".to_string(),
+                    uploaded: Instant::now() - COVER_URL_TTL - Duration::from_secs(1),
+                },
+            );
+            cache.insert(
+                "nova.jpg".to_string(),
+                CachedCover {
+                    url: "https://exemplo/nova.jpg".to_string(),
+                    uploaded: Instant::now(),
+                },
+            );
+        }
+
+        assert_eq!(uploader.get("velha.jpg"), None);
+        assert!(!uploader.cache.lock().unwrap().contains_key("velha.jpg"));
+        assert_eq!(
+            uploader.get("nova.jpg").as_deref(),
+            Some("https://exemplo/nova.jpg")
+        );
+    }
+
+    #[test]
+    fn cleanup_removes_only_old_jpegs() {
+        let root = tempfile::TempDir::new().unwrap();
+        let old = root.path().join("antiga.jpg");
+        let fresh = root.path().join("nova.jpg");
+        let other = root.path().join("nota.txt");
+        fs::write(&old, b"jpeg").unwrap();
+        fs::write(&fresh, b"jpeg").unwrap();
+        fs::write(&other, b"texto").unwrap();
+
+        let ancient = SystemTime::now() - Duration::from_secs(40 * 24 * 60 * 60);
+        fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(ancient)
+            .unwrap();
+
+        cleanup_cover_cache_in(root.path(), COVER_FILE_MAX_AGE);
+
+        assert!(!old.exists(), "capa antiga deve ser removida");
+        assert!(fresh.exists(), "capa recente deve permanecer");
+        assert!(other.exists(), "arquivos que não são capas não são tocados");
     }
 
     #[cfg(unix)]

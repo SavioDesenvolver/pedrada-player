@@ -104,7 +104,7 @@ fn pick_with(
     len: usize,
     shuffle: bool,
     repeat: RepeatMode,
-    mut rng: Rng,
+    rng: &mut Rng,
     current: usize,
     natural: bool,
 ) -> Option<usize> {
@@ -233,7 +233,17 @@ impl Playback {
     /// que a chamada seguinte de [`Self::next`] vai devolver.
     pub fn peek_next(&self, natural: bool) -> Option<usize> {
         let current = self.current?;
-        self.pick(current, natural)
+        // A cópia do gerador permite prever o sorteio sem consumir o estado
+        // que a próxima chamada de `next` vai usar.
+        let mut rng = self.rng.clone();
+        pick_with(
+            self.len,
+            self.shuffle,
+            self.repeat,
+            &mut rng,
+            current,
+            natural,
+        )
     }
 
     /// Escolhe a próxima faixa.
@@ -243,7 +253,14 @@ impl Playback {
     /// para no fim da lista quando a repetição está desligada.
     pub fn next(&mut self, natural: bool) -> Option<usize> {
         let current = self.current?;
-        let index = self.pick(current, natural)?;
+        let index = pick_with(
+            self.len,
+            self.shuffle,
+            self.repeat,
+            &mut self.rng,
+            current,
+            natural,
+        )?;
         self.select(index)
     }
 
@@ -263,17 +280,6 @@ impl Playback {
         let current = self.current.unwrap_or(0);
         let index = (current + self.len - 1) % self.len;
         self.select(index)
-    }
-
-    fn pick(&self, current: usize, natural: bool) -> Option<usize> {
-        pick_with(
-            self.len,
-            self.shuffle,
-            self.repeat,
-            self.rng.clone(),
-            current,
-            natural,
-        )
     }
 
     fn remember(&mut self, index: usize) {
@@ -647,6 +653,22 @@ mod tests {
             assert_ne!(next, before);
             assert!(next < 5);
         }
+    }
+
+    #[test]
+    fn shuffle_advances_the_rng_and_visits_every_track() {
+        // Regressão: `Playback::pick` clonava o gerador, então o estado nunca
+        // avançava e o "aleatório" ficava preso em duas faixas alternadas.
+        let mut playback = Playback::with_seed(6, 0x5EED);
+        playback.set_shuffle(true);
+        playback.select(0);
+
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..80 {
+            seen.insert(playback.next(true).unwrap());
+        }
+
+        assert_eq!(seen.len(), 6, "o sorteio deve alcançar todas as faixas");
     }
 
     #[test]

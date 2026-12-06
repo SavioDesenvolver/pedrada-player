@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -37,6 +37,10 @@ const DEFAULT_API: &str =
 const USER_AGENT: &str = "pedrada-player-updater";
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+/// Reconsulta o GitHub de tempos em tempos em sessões longas.
+const AUTO_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+/// Intervalo mínimo entre eventos de progresso enviados à interface.
+const PROGRESS_STEP: u64 = 512 * 1024;
 
 /// Sistemas operacionais com binário publicado.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -481,6 +485,7 @@ fn download(
     client: &reqwest::blocking::Client,
     asset: &Asset,
     destination: &Path,
+    progress: &mut impl FnMut(u64, u64),
 ) -> Result<String, UpdateError> {
     let mut response = client
         .get(&asset.url)
@@ -490,10 +495,18 @@ fn download(
         return Err(UpdateError::Http(response.status().as_u16()));
     }
 
+    let total = if asset.size > 0 {
+        asset.size
+    } else {
+        response.content_length().unwrap_or(0)
+    };
+    progress(0, total);
+
     let mut file = fs::File::create(destination)?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 64 * 1024];
-    let mut total = 0u64;
+    let mut downloaded = 0u64;
+    let mut next_report = PROGRESS_STEP;
     loop {
         let read = response
             .read(&mut buffer)
@@ -503,13 +516,19 @@ fn download(
         }
         file.write_all(&buffer[..read])?;
         hasher.update(&buffer[..read]);
-        total += read as u64;
+        downloaded += read as u64;
+
+        if downloaded >= next_report || (total > 0 && downloaded >= total) {
+            progress(downloaded, total);
+            next_report = downloaded.saturating_add(PROGRESS_STEP);
+        }
     }
     file.flush()?;
+    progress(downloaded, total.max(downloaded));
 
-    if asset.size > 0 && total != asset.size {
+    if asset.size > 0 && downloaded != asset.size {
         return Err(UpdateError::Install(format!(
-            "download incompleto: {total} de {} bytes",
+            "download incompleto: {downloaded} de {} bytes",
             asset.size
         )));
     }
@@ -555,6 +574,14 @@ fn verify_checksum(expected: &str, actual: &str) -> Result<(), UpdateError> {
 
 /// Baixa e instala a release; devolve o que aconteceu com o executável.
 pub fn install(release: &Release) -> Result<InstallOutcome, UpdateError> {
+    install_with_progress(release, |_, _| {})
+}
+
+/// Variante de [`install`] que reporta o progresso do download.
+fn install_with_progress(
+    release: &Release,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<InstallOutcome, UpdateError> {
     let asset = release
         .asset()
         .ok_or_else(|| UpdateError::NoAsset(platform_label()))?;
@@ -569,7 +596,7 @@ pub fn install(release: &Release) -> Result<InstallOutcome, UpdateError> {
     let downloaded = directory.path().join(safe_file_name(&asset.name));
 
     let client = http_client(DOWNLOAD_TIMEOUT)?;
-    let actual = download(&client, asset, &downloaded)?;
+    let actual = download(&client, asset, &downloaded, &mut progress)?;
     if let Some(checksum_asset) = release.checksum_asset(asset) {
         let expected = fetch_checksum(&client, checksum_asset)?;
         verify_checksum(&expected, &actual)?;
@@ -701,6 +728,8 @@ pub fn restart_after(outcome: InstallOutcome) {
 pub enum UpdateEvent {
     /// Verificação terminou; `Some` quando há versão nova.
     Checked(Result<Option<Release>, UpdateError>),
+    /// Download em andamento (bytes baixados, total conhecido ou 0).
+    Progress { downloaded: u64, total: u64 },
     /// Instalação terminou.
     Installed {
         version: String,
@@ -722,6 +751,12 @@ pub struct Updater {
     pub failed: bool,
     /// Resultado da última instalação bem-sucedida.
     pub outcome: Option<InstallOutcome>,
+    /// Progresso do download atual, quando houver.
+    pub progress: Option<(u64, u64)>,
+    /// Verificação automática habilitada (`PEDRADA_DISABLE_UPDATE_CHECK` ausente).
+    auto_check_enabled: bool,
+    /// Instante da última verificação automática.
+    last_auto_check: Instant,
     /// Próxima verificação deve mostrar falhas (ação manual).
     notify_failure: bool,
 }
@@ -739,6 +774,9 @@ impl Updater {
             busy: auto_check,
             failed: false,
             outcome: None,
+            progress: None,
+            auto_check_enabled: auto_check,
+            last_auto_check: Instant::now(),
             notify_failure: false,
         };
 
@@ -746,6 +784,25 @@ impl Updater {
             spawn_check(sender);
         }
         updater
+    }
+
+    /// `true` quando já passou tempo suficiente desde a última verificação.
+    pub fn periodic_due(&self) -> bool {
+        self.auto_check_enabled
+            && !self.busy
+            && self.last_auto_check.elapsed() >= AUTO_CHECK_INTERVAL
+    }
+
+    /// Reconsulta em segundo plano, sem incomodar o usuário com falhas.
+    pub fn check_periodic(&mut self) {
+        if !self.periodic_due() {
+            return;
+        }
+        self.busy = true;
+        self.failed = false;
+        self.notify_failure = false;
+        self.last_auto_check = Instant::now();
+        spawn_check(self.sender.clone());
     }
 
     /// Verificação manual, com mensagem mesmo quando não há atualização.
@@ -759,6 +816,7 @@ impl Updater {
         self.failed = false;
         self.message = Some("Verificando atualizações…".to_string());
         self.notify_failure = true;
+        self.last_auto_check = Instant::now();
         spawn_check(self.sender.clone());
     }
 
@@ -771,10 +829,14 @@ impl Updater {
         self.failed = false;
         self.outcome = None;
         self.message = Some(format!("Baixando a versão {}…", release.tag));
+        self.progress = Some((0, release.asset().map(|asset| asset.size).unwrap_or(0)));
         let sender = self.sender.clone();
+        let progress_sender = self.sender.clone();
         let version = release.tag.clone();
         thread::spawn(move || {
-            let outcome = install(&release);
+            let outcome = install_with_progress(&release, |downloaded, total| {
+                let _ = progress_sender.send(UpdateEvent::Progress { downloaded, total });
+            });
             let _ = sender.send(UpdateEvent::Installed { version, outcome });
         });
     }
@@ -793,12 +855,14 @@ impl Updater {
                 UpdateEvent::Checked(Ok(Some(release))) => {
                     self.busy = false;
                     self.notify_failure = false;
+                    self.progress = None;
                     self.message = Some(format!("Versão {} disponível.", release.tag));
                     self.release = Some(release);
                     self.failed = false;
                 }
                 UpdateEvent::Checked(Ok(None)) => {
                     self.busy = false;
+                    self.progress = None;
                     if self.notify_failure {
                         self.message = Some("Você já está na versão mais recente.".to_string());
                     }
@@ -807,17 +871,27 @@ impl Updater {
                 }
                 UpdateEvent::Checked(Err(error)) => {
                     self.busy = false;
+                    self.progress = None;
                     if self.notify_failure {
                         self.message = Some(error.to_string());
                         self.failed = true;
                     }
                     self.notify_failure = false;
                 }
+                UpdateEvent::Progress { downloaded, total } => {
+                    self.progress = Some((downloaded, total));
+                    let percent = downloaded.min(total).saturating_mul(100).checked_div(total);
+                    self.message = Some(match percent {
+                        Some(percent) => format!("Baixando… {}%", percent.min(100)),
+                        None => format!("Baixando… {} KB", downloaded / 1024),
+                    });
+                }
                 UpdateEvent::Installed {
                     version,
                     outcome: Ok(outcome),
                 } => {
                     self.busy = false;
+                    self.progress = None;
                     self.release = None;
                     self.failed = false;
                     self.notify_failure = false;
@@ -829,6 +903,7 @@ impl Updater {
                     outcome: Err(error),
                 } => {
                     self.busy = false;
+                    self.progress = None;
                     self.failed = true;
                     self.notify_failure = false;
                     self.message = Some(format!("Falha ao atualizar para {version}: {error}"));
@@ -1014,6 +1089,74 @@ mod tests {
         assert_eq!(
             strip_deleted_suffix(Path::new("/opt/pedrada-player")),
             PathBuf::from("/opt/pedrada-player")
+        );
+    }
+
+    fn idle_updater() -> Updater {
+        let (sender, receiver) = mpsc::channel();
+        Updater {
+            sender,
+            receiver,
+            release: None,
+            message: None,
+            busy: false,
+            failed: false,
+            outcome: None,
+            progress: None,
+            auto_check_enabled: true,
+            last_auto_check: Instant::now(),
+            notify_failure: false,
+        }
+    }
+
+    #[test]
+    fn progress_events_reach_the_ui() {
+        let mut updater = idle_updater();
+        updater.busy = true;
+        updater
+            .sender
+            .send(UpdateEvent::Progress {
+                downloaded: 512,
+                total: 1024,
+            })
+            .unwrap();
+
+        assert!(updater.poll());
+        assert_eq!(updater.progress, Some((512, 1024)));
+        assert!(updater.busy);
+        assert!(updater.message.as_deref().unwrap().contains("50%"));
+
+        updater
+            .sender
+            .send(UpdateEvent::Installed {
+                version: "v9.9.9".to_string(),
+                outcome: Ok(InstallOutcome::Replaced),
+            })
+            .unwrap();
+        assert!(updater.poll());
+        assert_eq!(updater.progress, None);
+        assert!(!updater.busy);
+    }
+
+    #[test]
+    fn periodic_check_only_runs_after_the_interval() {
+        let mut updater = idle_updater();
+        assert!(!updater.periodic_due());
+
+        updater.last_auto_check = Instant::now() - AUTO_CHECK_INTERVAL - Duration::from_secs(1);
+        assert!(updater.periodic_due());
+
+        updater.busy = true;
+        assert!(
+            !updater.periodic_due(),
+            "não reconsulta durante outra operação"
+        );
+
+        updater.busy = false;
+        updater.auto_check_enabled = false;
+        assert!(
+            !updater.periodic_due(),
+            "respeita a variável de desligamento"
         );
     }
 

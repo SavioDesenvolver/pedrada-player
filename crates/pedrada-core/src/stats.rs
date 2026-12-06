@@ -110,6 +110,9 @@ impl ListeningStats {
         }
 
         let conn = Connection::open(path)?;
+        // Várias instâncias do player podem abrir o mesmo banco. O timeout
+        // faz a segunda esperar a primeira liberar em vez de falhar na hora.
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
@@ -583,6 +586,22 @@ mod tests {
         let zero_days = stats.summary(Some(0)).unwrap();
         assert_eq!(zero_days.period_days, None);
         assert_eq!(zero_days.plays, 1);
+    }
+
+    #[test]
+    fn sets_a_busy_timeout_for_concurrent_instances() {
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("stats.db");
+        let stats = ListeningStats::open(&path).unwrap();
+        let timeout: i64 = stats
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(timeout, 5000);
+
+        // Uma segunda instância também consegue abrir e ler o mesmo banco.
+        let second = ListeningStats::open(&path).unwrap();
+        assert_eq!(second.summary(None).unwrap().plays, 0);
     }
 
     #[test]

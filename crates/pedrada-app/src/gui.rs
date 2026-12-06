@@ -6,8 +6,9 @@
 //! medidas, cores e espaçamentos do CustomTkinter.
 
 use std::path::PathBuf;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{
@@ -328,6 +329,12 @@ struct PedradaApp {
     update_prompt: bool,
     /// Release já dispensada pelo usuário nesta execução.
     update_dismissed: Option<String>,
+    /// Versão que o usuário pediu para não avisar automaticamente.
+    ignored_version: Option<String>,
+
+    /// Varredura de biblioteca em andamento (pasta e faixas ao terminar).
+    scan_rx: Option<Receiver<(PathBuf, Vec<pedrada_core::Track>)>>,
+    scanning_folder: Option<PathBuf>,
 
     last_position: f64,
 }
@@ -365,6 +372,9 @@ impl PedradaApp {
             updater: Updater::new(),
             update_prompt: false,
             update_dismissed: None,
+            ignored_version: config.ignored_version.clone(),
+            scan_rx: None,
+            scanning_folder: None,
             last_position: 0.0,
         };
 
@@ -414,8 +424,56 @@ impl PedradaApp {
         ctx.set_visuals(visuals);
     }
 
+    /// Inicia a varredura da pasta em segundo plano.
+    ///
+    /// Ler as tags de uma biblioteca grande pode levar segundos; antes isso
+    /// travava a janela inteira. A interface mostra o estado de carregamento e
+    /// aplica o resultado quando a thread termina.
     fn open_folder(&mut self, folder: PathBuf) {
-        let tracks = scan_folder(&folder, true);
+        let (sender, receiver) = mpsc::channel();
+        let path = folder.clone();
+        let spawned = thread::Builder::new()
+            .name("library-scan".to_string())
+            .spawn(move || {
+                let tracks = scan_folder(&path, true);
+                let _ = sender.send((path, tracks));
+            });
+
+        match spawned {
+            Ok(_) => {
+                self.scanning_folder = Some(folder);
+                self.scan_rx = Some(receiver);
+            }
+            Err(_) => {
+                // Sem thread disponível: faz a leitura na hora para não perder
+                // o pedido do usuário.
+                self.scanning_folder = None;
+                self.scan_rx = None;
+                let tracks = scan_folder(&folder, true);
+                self.apply_scan(folder, tracks);
+            }
+        }
+    }
+
+    fn poll_scan(&mut self) {
+        let Some(receiver) = &self.scan_rx else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok((folder, tracks)) => {
+                self.scan_rx = None;
+                self.scanning_folder = None;
+                self.apply_scan(folder, tracks);
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.scan_rx = None;
+                self.scanning_folder = None;
+            }
+        }
+    }
+
+    fn apply_scan(&mut self, folder: PathBuf, tracks: Vec<pedrada_core::Track>) {
         if tracks.is_empty() {
             rfd::MessageDialog::new()
                 .set_level(rfd::MessageLevel::Warning)
@@ -670,6 +728,7 @@ impl PedradaApp {
             volume: self.volume,
             shuffle: self.shuffle,
             repeat: self.repeat,
+            ignored_version: self.ignored_version.clone(),
         };
         let _ = config.save(config_path());
     }
@@ -908,15 +967,23 @@ impl PedradaApp {
 
         // Linha de informações: pasta e estado do Discord.
         let info_y = top + 69.5;
-        let folder_text = match &self.folder {
-            Some(folder) => {
-                let name = folder
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or("Pasta");
-                format!("{name} · {} faixas", self.playlist.tracks().len())
+        let folder_text = if let Some(folder) = &self.scanning_folder {
+            let name = folder
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("pasta");
+            format!("Lendo {name}…")
+        } else {
+            match &self.folder {
+                Some(folder) => {
+                    let name = folder
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("Pasta");
+                    format!("{name} · {} faixas", self.playlist.tracks().len())
+                }
+                None => "Nenhuma pasta selecionada".to_string(),
             }
-            None => "Nenhuma pasta selecionada".to_string(),
         };
         painter.text(
             egui::pos2(left + 18.0, info_y),
@@ -1700,7 +1767,8 @@ impl PedradaApp {
             updater::restart_after(outcome);
         }
         if let Some(release) = &self.updater.release {
-            if self.update_dismissed.as_deref() != Some(release.tag.as_str()) {
+            let ignored = self.ignored_version.as_deref() == Some(release.tag.as_str());
+            if !ignored && self.update_dismissed.as_deref() != Some(release.tag.as_str()) {
                 self.update_prompt = true;
             }
         }
@@ -1718,9 +1786,11 @@ impl PedradaApp {
         let busy = self.updater.busy;
         let failed = self.updater.failed;
         let message = self.updater.message.clone();
+        let progress = self.updater.progress;
         let mut open = true;
         let mut install = false;
         let mut dismiss = false;
+        let mut ignore = false;
 
         egui::Window::new("Atualização do Pedrada Player")
             .open(&mut open)
@@ -1739,6 +1809,19 @@ impl PedradaApp {
                                 .size(FONT_12),
                         );
                     });
+                    if let Some((downloaded, total)) = progress.filter(|(_, total)| *total > 0) {
+                        let ratio = (downloaded as f32 / total as f32).clamp(0.0, 1.0);
+                        ui.add_space(8.0);
+                        ui.add(
+                            egui::ProgressBar::new(ratio)
+                                .desired_width(420.0)
+                                .text(format!(
+                                    "{} / {}",
+                                    format_bytes(downloaded),
+                                    format_bytes(total)
+                                )),
+                        );
+                    }
                     return;
                 }
 
@@ -1784,6 +1867,9 @@ impl PedradaApp {
                         if ui.button("Atualizar agora").clicked() {
                             install = true;
                         }
+                        if ui.button("Ignorar esta versão").clicked() {
+                            ignore = true;
+                        }
                         if ui.button("Depois").clicked() {
                             dismiss = true;
                         }
@@ -1810,12 +1896,32 @@ impl PedradaApp {
                 self.updater.install(release);
             }
         }
+        if ignore {
+            if let Some(release) = &self.updater.release {
+                self.ignored_version = Some(release.tag.clone());
+                self.save_config();
+            }
+            self.update_prompt = false;
+        }
         if dismiss || !open {
             self.update_prompt = false;
             if let Some(release) = &self.updater.release {
                 self.update_dismissed = Some(release.tag.clone());
             }
         }
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    let bytes = bytes as f64;
+    if bytes >= MB {
+        format!("{:.1} MB", bytes / MB)
+    } else if bytes >= KB {
+        format!("{:.0} KB", bytes / KB)
+    } else {
+        format!("{} B", bytes as u64)
     }
 }
 
@@ -2422,6 +2528,7 @@ impl eframe::App for PedradaApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.apply_theme(&ctx);
+        self.poll_scan();
         self.poll_engine();
         self.tick_stats();
         self.refresh_cover(&ctx);
@@ -2440,6 +2547,11 @@ impl eframe::App for PedradaApp {
         self.stats_window(&ctx);
         self.poll_updater(&ctx);
         self.update_window(&ctx);
+
+        if self.updater.periodic_due() {
+            self.updater.check_periodic();
+            ctx.request_repaint();
+        }
 
         ctx.request_repaint_after(Duration::from_millis(50));
     }
@@ -2472,4 +2584,16 @@ pub fn run(initial_folder: Option<PathBuf>) -> eframe::Result {
         options,
         Box::new(move |cc| Ok(Box::new(PedradaApp::new(cc, initial_folder)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_bytes;
+
+    #[test]
+    fn formats_download_sizes() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2 KB");
+        assert_eq!(format_bytes(3 * 1024 * 1024), "3.0 MB");
+    }
 }
