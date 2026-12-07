@@ -330,6 +330,13 @@ pedrada-player/
 │       └── tests/
 │           └── acceptance.rs   # 13 testes de aceitação do binário
 ├── python/                     # versão Python original (referência)
+├── android/                    # app Android (Kotlin + Compose + Media3)
+│   └── app/src/main/
+│       ├── java/com/pedrada/player/
+│       │   ├── data/           # Room + leitura do MediaStore
+│       │   ├── playback/       # MediaSessionService (segundo plano)
+│       │   └── ui/             # telas em Jetpack Compose
+│       └── res/                # tema, ícone e notificação
 ├── docs/                       # capturas de tela
 └── .github/workflows/          # CI e publicação de releases
 ```
@@ -360,6 +367,58 @@ avanço do modo aleatório, cache/TTL das capas do Discord, verificação de ver
 progresso de download, checksum, instalação do binário e rejeição de arquivo
 corrompido. O teste de atualização sobe um servidor HTTP local e não acessa a
 internet.
+
+---
+
+## 📱 Android
+
+O app Android fica em `android/` e usa **Kotlin + Jetpack Compose + Media3**:
+
+- 📚 **Biblioteca persistida**: as faixas são lidas do MediaStore e guardadas em
+  um banco Room. Ao abrir o app, músicas e álbuns já estão lá — não é preciso
+  adicionar pasta toda vez. Arquivos novos entram ao atualizar (⟳) ou voltar ao app.
+- 🎧 **Reprodução em segundo plano**: o `MediaSessionService` com ExoPlayer
+  continua tocando com a tela bloqueada ou o app minimizado, com controles na
+  notificação, na tela de bloqueio e em fones Bluetooth.
+- 🔎 **Busca** por música, artista ou álbum, **álbuns com capa** e fila por álbum.
+- 🎨 **Mesma paleta do desktop**, com capa grande no player completo.
+- 🚫 Sem Discord Rich Presence no mobile.
+
+### Instalar
+
+Baixe `pedrada-player-android.apk` na
+[última release](https://github.com/SavioDesenvolver/pedrada-player/releases/latest),
+autorize a instalação de fontes desconhecidas quando o Android pedir e conceda o
+acesso aos áudios na primeira abertura.
+
+Requisitos: Android 8.0 (API 26) ou superior.
+
+### Compilar
+
+```bash
+cd android
+
+# JDK 17+ e Android SDK 35 (ANDROID_HOME ou android/local.properties)
+echo "sdk.dir=$HOME/Android/Sdk" > local.properties
+
+./gradlew assembleDebug    # APK de teste
+./gradlew assembleRelease  # APK de release
+```
+
+O APK fica em `android/app/build/outputs/apk/`.
+
+Para assinar a release, crie `android/keystore.properties` (fora do git):
+
+```properties
+storeFile=pedrada-release.jks
+storePassword=...
+keyAlias=pedrada
+keyPassword=...
+```
+
+Sem esse arquivo, o `assembleRelease` gera um APK não assinado. O keystore usado
+nas versões publicadas deve ser guardado — o Android exige a mesma assinatura
+para instalar atualizações por cima do app.
 
 ---
 

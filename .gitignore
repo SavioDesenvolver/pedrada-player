@@ -17,6 +17,17 @@ dist/
 # Rust
 /target/
 
+# Android
+/android/.gradle/
+/android/.kotlin/
+/android/local.properties
+/android/keystore.properties
+/android/*.jks
+/android/app/build/
+/android/build/
+*.apk
+*.aab
+
 # Configurações e dados locais
 .env
 *.db

@@ -1,0 +1,286 @@
+package com.pedrada.player
+
+import android.app.Application
+import android.content.ComponentName
+import android.os.Bundle
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.Player
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
+import com.google.common.util.concurrent.ListenableFuture
+import com.pedrada.player.data.AlbumGroup
+import com.pedrada.player.data.MusicRepository
+import com.pedrada.player.data.TrackEntity
+import com.pedrada.player.playback.PlaybackService
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+data class PlayerUiState(
+    val hasMedia: Boolean = false,
+    val isPlaying: Boolean = false,
+    val title: String = "",
+    val artist: String = "",
+    val album: String = "",
+    val albumId: Long = -1L,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val shuffle: Boolean = false,
+    val repeatMode: Int = Player.REPEAT_MODE_OFF,
+    val currentTrackId: Long? = null,
+) {
+    val progress: Float
+        get() = if (durationMs > 0) {
+            (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+}
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val repository: MusicRepository =
+        (application as PedradaApplication).repository
+    private val appContext = application.applicationContext
+
+    val tracks: StateFlow<List<TrackEntity>> = repository.tracks.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5_000),
+        emptyList(),
+    )
+
+    val albums: StateFlow<List<AlbumGroup>> = repository.albums.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5_000),
+        emptyList(),
+    )
+
+    private val _player = MutableStateFlow(PlayerUiState())
+    val player: StateFlow<PlayerUiState> = _player.asStateFlow()
+
+    var search by mutableStateOf("")
+        private set
+
+    var selectedAlbum by mutableStateOf<AlbumGroup?>(null)
+        private set
+
+    var showFullPlayer by mutableStateOf(false)
+        private set
+
+    var permissionGranted by mutableStateOf(false)
+        private set
+
+    var refreshing by mutableStateOf(false)
+        private set
+
+    private var controllerFuture: ListenableFuture<MediaController>? = null
+    private var controller: MediaController? = null
+    private var pendingPlayback: Pair<TrackEntity, List<TrackEntity>>? = null
+
+    private val listener = object : Player.Listener {
+        override fun onEvents(player: Player, events: Player.Events) {
+            sync(player)
+        }
+    }
+
+    init {
+        connectToService()
+        viewModelScope.launch {
+            while (isActive) {
+                controller?.let { player ->
+                    if (player.mediaItemCount > 0) {
+                        _player.update {
+                            it.copy(
+                                positionMs = player.currentPosition.coerceAtLeast(0L),
+                                durationMs = player.duration.takeIf { value -> value > 0 }
+                                    ?: it.durationMs,
+                            )
+                        }
+                    }
+                }
+                delay(500)
+            }
+        }
+    }
+
+    private fun connectToService() {
+        val token = SessionToken(
+            appContext,
+            ComponentName(appContext, PlaybackService::class.java),
+        )
+        val future = MediaController.Builder(appContext, token).buildAsync()
+        controllerFuture = future
+        future.addListener(
+            {
+                val connected = runCatching { future.get() }.getOrNull() ?: return@addListener
+                controller = connected
+                connected.addListener(listener)
+                sync(connected)
+                pendingPlayback?.let { (track, queue) ->
+                    pendingPlayback = null
+                    playTrack(track, queue)
+                }
+            },
+            ContextCompat.getMainExecutor(appContext),
+        )
+    }
+
+    private fun sync(player: Player) {
+        val item = player.currentMediaItem
+        val metadata = item?.mediaMetadata
+        _player.value = PlayerUiState(
+            hasMedia = player.mediaItemCount > 0,
+            isPlaying = player.isPlaying,
+            title = metadata?.title?.toString().orEmpty(),
+            artist = metadata?.artist?.toString().orEmpty(),
+            album = metadata?.albumTitle?.toString().orEmpty(),
+            albumId = metadata?.extras?.getLong(KEY_ALBUM_ID) ?: -1L,
+            positionMs = player.currentPosition.coerceAtLeast(0L),
+            durationMs = player.duration.takeIf { value -> value > 0 }
+                ?: metadata?.extras?.getLong(KEY_DURATION)
+                ?: 0L,
+            shuffle = player.shuffleModeEnabled,
+            repeatMode = player.repeatMode,
+            currentTrackId = item?.mediaId?.toLongOrNull(),
+        )
+    }
+
+    fun setPermission(granted: Boolean) {
+        permissionGranted = granted
+    }
+
+    fun refreshLibrary() {
+        if (refreshing) return
+        refreshing = true
+        viewModelScope.launch {
+            try {
+                repository.refresh()
+            } finally {
+                refreshing = false
+            }
+        }
+    }
+
+    fun updateSearch(value: String) {
+        search = value
+    }
+
+    fun openAlbum(album: AlbumGroup?) {
+        selectedAlbum = album
+    }
+
+    fun openFullPlayer(open: Boolean) {
+        showFullPlayer = open
+    }
+
+    fun playTrack(track: TrackEntity, queue: List<TrackEntity>) {
+        val player = controller
+        if (player == null) {
+            pendingPlayback = track to queue
+            return
+        }
+        val index = queue.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
+        player.setMediaItems(queue.map { it.toMediaItem() }, index, 0L)
+        player.prepare()
+        player.play()
+    }
+
+    fun playAlbum(album: AlbumGroup) {
+        album.tracks.firstOrNull()?.let { playTrack(it, album.tracks) }
+    }
+
+    fun togglePlayPause() {
+        val player = controller ?: return
+        if (player.isPlaying) {
+            player.pause()
+        } else {
+            if (player.playbackState == Player.STATE_IDLE) {
+                player.prepare()
+            }
+            player.play()
+        }
+    }
+
+    fun next() {
+        controller?.seekToNext()
+    }
+
+    fun previous() {
+        controller?.seekToPrevious()
+    }
+
+    fun seekTo(positionMs: Long) {
+        controller?.seekTo(positionMs)
+    }
+
+    fun toggleShuffle() {
+        val player = controller ?: return
+        player.shuffleModeEnabled = !player.shuffleModeEnabled
+    }
+
+    fun cycleRepeat() {
+        val player = controller ?: return
+        player.repeatMode = when (player.repeatMode) {
+            Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
+            Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
+            else -> Player.REPEAT_MODE_OFF
+        }
+    }
+
+    fun playNextInLibrary(track: TrackEntity) {
+        controller?.let {
+            val item = track.toMediaItem()
+            it.addMediaItem(item)
+            it.seekToNextMediaItem()
+            it.prepare()
+            it.play()
+        }
+    }
+
+    override fun onCleared() {
+        controller?.removeListener(listener)
+        controllerFuture?.let { MediaController.releaseFuture(it) }
+        controllerFuture = null
+        controller = null
+        super.onCleared()
+    }
+
+    private fun TrackEntity.toMediaItem(): MediaItem {
+        val extras = Bundle().apply {
+            putLong(KEY_ALBUM_ID, albumId)
+            putLong(KEY_DURATION, durationMs)
+        }
+        val metadata = MediaMetadata.Builder()
+            .setTitle(title)
+            .setArtist(artist)
+            .setAlbumTitle(album)
+            .setArtworkUri(artworkUri)
+            .setIsBrowsable(false)
+            .setIsPlayable(true)
+            .setExtras(extras)
+            .build()
+        return MediaItem.Builder()
+            .setMediaId(id.toString())
+            .setUri(contentUri)
+            .setMediaMetadata(metadata)
+            .build()
+    }
+
+    companion object {
+        private const val KEY_ALBUM_ID = "pedrada.album_id"
+        private const val KEY_DURATION = "pedrada.duration"
+    }
+}
