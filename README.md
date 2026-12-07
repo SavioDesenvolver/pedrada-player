@@ -219,6 +219,8 @@ funcionando normalmente (sem depender de internet).
 2. Crie e envie uma tag: `git tag v2.2.0 && git push origin v2.2.0`.
 3. O workflow `.github/workflows/release.yml` compila Linux e Windows, gera os
    `.sha256` e publica os dois binários na release.
+4. Se precisar repetir a publicação (ou disparar sem uma nova tag):
+   `gh workflow run Release -f tag=v2.2.0`.
 
 Para testar o atualizador sem publicar nada, aponte a API para um servidor local:
 
