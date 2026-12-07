@@ -10,7 +10,16 @@ cargo build --release -p pedrada-app || exit /b 1
 if not exist dist mkdir dist
 copy /y target\release\pedrada-app.exe "dist\%ASSET%" >nul || exit /b 1
 
-powershell -NoProfile -Command "$hash = (Get-FileHash -Algorithm SHA256 -Path 'dist\%ASSET%').Hash.ToLower(); Set-Content -NoNewline -Encoding ascii 'dist\%ASSET%.sha256' ($hash + '  %ASSET%')" || exit /b 1
+set "HASH="
+for /f "skip=1 delims=" %%H in ('certutil -hashfile "dist\%ASSET%" SHA256') do (
+    if not defined HASH set "HASH=%%H"
+)
+if not defined HASH (
+    echo Falha ao gerar o checksum SHA256. 1>&2
+    exit /b 1
+)
+set "HASH=%HASH: =%"
+(echo %HASH%  %ASSET%)> "dist\%ASSET%.sha256"
 
 echo.
 echo Pronto: %cd%\dist\%ASSET%

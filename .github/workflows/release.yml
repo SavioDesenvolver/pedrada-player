@@ -43,6 +43,16 @@ jobs:
       - name: Build e pacote
         run: ${{ matrix.script }}
 
+      - name: Gerar checksums
+        shell: bash
+        run: |
+          cd dist
+          rm -f ./*.sha256
+          for file in *; do
+            [ -f "$file" ] || continue
+            sha256sum "$file" > "$file.sha256"
+          done
+
       - name: Publicar binário e checksum
         uses: softprops/action-gh-release@v2
         with:
