@@ -1036,7 +1036,9 @@ mod tests {
             notes: String::new(),
             assets,
         };
-        let binary = release.asset().unwrap();
+        // Usa o primeiro asset diretamente: `release.asset()` depende da
+        // plataforma e este teste precisa rodar igual no Linux e no Windows.
+        let binary = &release.assets[0];
         let checksum = release.checksum_asset(binary).unwrap();
         assert_eq!(checksum.name, "pedrada-player-linux-x86_64.sha256");
     }
