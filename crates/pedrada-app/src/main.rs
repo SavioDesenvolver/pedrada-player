@@ -12,6 +12,7 @@ use pedrada_core::{
 };
 
 mod discord;
+mod engine;
 mod gui;
 mod updater;
 

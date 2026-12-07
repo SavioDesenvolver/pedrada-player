@@ -22,6 +22,7 @@ use pedrada_core::{
 };
 
 use crate::discord::{self, Activity, CoverUploader, DiscordRpc};
+use crate::engine::EngineHandle;
 use crate::updater::{self, Updater};
 use crate::APP_VERSION;
 
@@ -299,7 +300,7 @@ fn install_fonts(ctx: &egui::Context) {
 struct PedradaApp {
     folder: Option<PathBuf>,
     playlist: Playlist,
-    engine: Option<AudioEngine>,
+    engine: Option<EngineHandle>,
     audio_error: Option<String>,
 
     current: Option<usize>,
@@ -512,7 +513,7 @@ impl PedradaApp {
 
         match AudioEngine::new(tracks, self.volume, self.shuffle, self.repeat) {
             Ok(engine) => {
-                self.engine = Some(engine);
+                self.engine = Some(EngineHandle::new(engine));
                 self.audio_error = None;
             }
             Err(error) => self.audio_error = Some(error.to_string()),
@@ -528,8 +529,8 @@ impl PedradaApp {
         self.finish_stats(completed);
         self.ensure_engine();
 
-        let result = match self.engine.as_mut() {
-            Some(engine) => engine.play(index),
+        let result = match self.engine.as_ref() {
+            Some(engine) => engine.lock().play(index),
             None => return,
         };
         match result {
@@ -553,7 +554,7 @@ impl PedradaApp {
         let active = self
             .engine
             .as_ref()
-            .map(AudioEngine::is_active)
+            .map(|engine| engine.lock().is_active())
             .unwrap_or(false);
         if !active {
             let index = self
@@ -567,10 +568,10 @@ impl PedradaApp {
         let was_paused = self
             .engine
             .as_ref()
-            .map(AudioEngine::is_paused)
+            .map(|engine| engine.lock().is_paused())
             .unwrap_or(false);
-        let result = match self.engine.as_mut() {
-            Some(engine) => engine.toggle(),
+        let result = match self.engine.as_ref() {
+            Some(engine) => engine.lock().toggle(),
             None => return,
         };
         if let Err(error) = result {
@@ -590,8 +591,8 @@ impl PedradaApp {
         let completed = self.track_completed();
         self.finish_stats(completed);
 
-        let result = match self.engine.as_mut() {
-            Some(engine) => engine.next(false),
+        let result = match self.engine.as_ref() {
+            Some(engine) => engine.lock().next(false),
             None => return,
         };
         match result {
@@ -612,8 +613,8 @@ impl PedradaApp {
         let completed = self.track_completed();
         self.finish_stats(completed);
 
-        let result = match self.engine.as_mut() {
-            Some(engine) => engine.previous(),
+        let result = match self.engine.as_ref() {
+            Some(engine) => engine.lock().previous(),
             None => return,
         };
         match result {
@@ -630,12 +631,33 @@ impl PedradaApp {
     }
 
     fn poll_engine(&mut self) {
-        let Some(event) = self.engine.as_mut().and_then(AudioEngine::update) else {
-            return;
-        };
+        // A thread de áudio avança as faixas sozinha; aqui só aplicamos os
+        // eventos pendentes. A chamada direta a `update` é uma reserva para o
+        // caso raro de a thread não ter sido criada.
+        while let Some(event) = self.engine.as_ref().and_then(EngineHandle::poll) {
+            self.apply_playback_event(event);
+        }
+        let fallback = self
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.lock().update());
+        if let Some(event) = fallback {
+            self.apply_playback_event(event);
+        }
+    }
 
+    fn apply_playback_event(&mut self, event: PlaybackEvent) {
         match event {
             PlaybackEvent::Started(index) => {
+                // Um evento pode ter ficado na fila enquanto o usuário trocava
+                // de faixa manualmente; nesse caso o motor já está em outra.
+                let current = self
+                    .engine
+                    .as_ref()
+                    .and_then(|engine| engine.lock().current_index());
+                if current != Some(index) {
+                    return;
+                }
                 let completed = self.track_completed();
                 self.finish_stats(completed);
                 self.current = Some(index);
@@ -645,6 +667,13 @@ impl PedradaApp {
                 self.prewarm_next_cover();
             }
             PlaybackEvent::Ended => {
+                let active = self
+                    .engine
+                    .as_ref()
+                    .is_some_and(|engine| engine.lock().is_active());
+                if active {
+                    return;
+                }
                 let completed = self.track_completed();
                 self.finish_stats(completed);
                 self.update_rpc();
@@ -656,11 +685,18 @@ impl PedradaApp {
         let Some(engine) = self.engine.as_ref() else {
             return;
         };
-        if !engine.is_active() || engine.is_paused() {
+        let (active, paused, position) = {
+            let engine = engine.lock();
+            (
+                engine.is_active(),
+                engine.is_paused(),
+                engine.position().as_secs_f64(),
+            )
+        };
+        if !active || paused {
             return;
         }
 
-        let position = engine.position().as_secs_f64();
         if let Some(stats) = self.stats.as_mut() {
             let delta = position - self.last_position;
             if delta > 0.0 && delta <= 1.5 {
@@ -791,19 +827,26 @@ impl PedradaApp {
 
     /// Atualiza o Rich Presence a partir do estado atual do player.
     fn update_rpc(&mut self) {
-        let engine = self.engine.as_ref();
-        let track = self.current_track();
-        let (Some(engine), Some(track)) = (engine, track) else {
+        let Some(engine) = self.engine.as_ref() else {
             self.discord.set_activity(None);
             return;
         };
-        if !engine.is_active() {
+        let Some(track) = self.current_track() else {
+            self.discord.set_activity(None);
+            return;
+        };
+        let (active, paused, position) = {
+            let engine = engine.lock();
+            (
+                engine.is_active(),
+                engine.is_paused(),
+                engine.position().as_secs_f64(),
+            )
+        };
+        if !active {
             self.discord.set_activity(None);
             return;
         }
-
-        let paused = engine.is_paused();
-        let position = engine.position().as_secs_f64();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -848,7 +891,7 @@ impl PedradaApp {
         let Some(next) = self
             .engine
             .as_ref()
-            .and_then(|engine| engine.playback().peek_next(true))
+            .and_then(|engine| engine.lock().playback().peek_next(true))
         else {
             return;
         };
@@ -1169,7 +1212,7 @@ impl PedradaApp {
         let mut position = self
             .engine
             .as_ref()
-            .map(|engine| engine.position().as_secs_f64())
+            .map(|engine| engine.lock().position().as_secs_f64())
             .unwrap_or(0.0);
         let progress_rect = Rect::from_min_size(
             egui::pos2(left + 24.0, progress_y),
@@ -1190,7 +1233,7 @@ impl PedradaApp {
         );
         if progress.changed() {
             if let Some(engine) = self.engine.as_ref() {
-                let _ = engine.seek(Duration::from_secs_f64(position));
+                let _ = engine.lock().seek(Duration::from_secs_f64(position));
             }
             self.last_position = position;
             self.update_rpc();
@@ -1235,8 +1278,8 @@ impl PedradaApp {
         );
         if volume_response.changed() {
             self.volume = volume.round().clamp(0.0, 100.0) as u8;
-            if let Some(engine) = self.engine.as_mut() {
-                engine.set_volume(self.volume);
+            if let Some(engine) = self.engine.as_ref() {
+                engine.lock().set_volume(self.volume);
             }
         }
         if volume_response.drag_stopped() {
@@ -1272,8 +1315,8 @@ impl PedradaApp {
         );
         if shuffle.clicked() {
             self.shuffle = !self.shuffle;
-            if let Some(engine) = self.engine.as_mut() {
-                engine.set_shuffle(self.shuffle);
+            if let Some(engine) = self.engine.as_ref() {
+                engine.lock().set_shuffle(self.shuffle);
             }
             self.save_config();
         }
@@ -1299,7 +1342,10 @@ impl PedradaApp {
         let paused = self
             .engine
             .as_ref()
-            .map(|engine| engine.is_paused() || !engine.is_active())
+            .map(|engine| {
+                let engine = engine.lock();
+                engine.is_paused() || !engine.is_active()
+            })
             .unwrap_or(true);
         let play_label = if paused { "▶" } else { "❚❚" };
         let play = paint_button(
@@ -1372,8 +1418,8 @@ impl PedradaApp {
                 RepeatMode::All => RepeatMode::One,
                 RepeatMode::One => RepeatMode::Off,
             };
-            if let Some(engine) = self.engine.as_mut() {
-                engine.set_repeat(self.repeat);
+            if let Some(engine) = self.engine.as_ref() {
+                engine.lock().set_repeat(self.repeat);
             }
             self.save_config();
         }
@@ -2525,14 +2571,17 @@ fn recent_section(ui: &mut egui::Ui, summary: &StatsSummary, palette: &Palette) 
 }
 
 impl eframe::App for PedradaApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        self.apply_theme(&ctx);
+    /// Trabalho que não desenha nada.
+    ///
+    /// O `eframe` pode chamar apenas `logic` quando a janela está minimizada ou
+    /// coberta — justamente o caso em que o player precisa continuar trocando
+    /// de faixa. Por isso a reprodução, as estatísticas e o atualizador ficam
+    /// aqui, e não dentro de `ui`.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_scan();
         self.poll_engine();
         self.tick_stats();
-        self.refresh_cover(&ctx);
-        self.handle_keys(&ctx);
+        self.poll_updater(ctx);
 
         // Quando o upload de uma capa termina, o RPC é atualizado com a URL.
         let mut uploaded = false;
@@ -2543,17 +2592,25 @@ impl eframe::App for PedradaApp {
             self.update_rpc();
         }
 
-        self.main_window(ui);
-        self.stats_window(&ctx);
-        self.poll_updater(&ctx);
-        self.update_window(&ctx);
-
         if self.updater.periodic_due() {
             self.updater.check_periodic();
             ctx.request_repaint();
         }
 
+        // Mantém a verificação de fim de faixa ativa mesmo quando a janela não
+        // está em primeiro plano (janela coberta, minimizada ou sem foco).
         ctx.request_repaint_after(Duration::from_millis(50));
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.apply_theme(&ctx);
+        self.refresh_cover(&ctx);
+        self.handle_keys(&ctx);
+
+        self.main_window(ui);
+        self.stats_window(&ctx);
+        self.update_window(&ctx);
     }
 
     /// Finaliza a sessão de audição em aberto ao fechar a janela.

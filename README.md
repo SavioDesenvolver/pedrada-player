@@ -53,6 +53,9 @@
 
 - 🦀 **100% Rust**: um único binário leve, sem runtime Python.
 - 🎧 **Reprodução local** de MP3, M4A, WAV, OGG e FLAC.
+- ▶️ **Fila independente da janela**: a troca automática de faixa roda em uma
+  thread própria, então o player continua avançando mesmo com a janela
+  minimizada, coberta por outro programa ou fora de foco.
 - 🎚️ **Áudio na taxa nativa da faixa**: o dispositivo é aberto em 44,1 kHz, 48 kHz
   etc. quando possível, sem resample (caminho transparente como o `ffplay`). Quando
   a saída não aceita a taxa, a conversão usa um filtro **sinc polifásico**
