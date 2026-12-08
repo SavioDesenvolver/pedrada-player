@@ -21,7 +21,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # Ubuntu 22.04 mantém a glibc antiga (2.35) para o binário rodar em
+          # mais distribuições. Runners mais novos exigiriam glibc recente.
+          - os: ubuntu-22.04
             script: ./build.sh
           - os: windows-latest
             script: .\build.bat
@@ -29,6 +31,9 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Em workflow_dispatch, compila exatamente a tag informada.
+          ref: ${{ inputs.tag || github.ref }}
 
       - uses: dtolnay/rust-toolchain@stable
 

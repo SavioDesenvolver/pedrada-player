@@ -101,6 +101,9 @@ sudo apt install build-essential pkg-config libasound2-dev \
   libxi-dev libxcursor-dev libxrandr-dev
 ```
 
+> Os binários prontos são compilados em Ubuntu 22.04 e exigem **glibc 2.35+**
+> (Debian 12+, Ubuntu 22.04+ e derivados).
+
 - **Windows**: apenas o toolchain Rust (`x86_64-pc-windows-msvc`). Nenhuma
   dependência extra.
 
