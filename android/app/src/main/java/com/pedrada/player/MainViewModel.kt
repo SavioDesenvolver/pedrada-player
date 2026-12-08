@@ -1,8 +1,11 @@
 package com.pedrada.player
 
+import android.app.ActivityManager
 import android.app.Application
 import android.content.ComponentName
+import android.content.Context
 import android.os.Bundle
+import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -88,6 +91,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var controller: MediaController? = null
+    private var connecting = false
     private var pendingPlayback: Pair<TrackEntity, List<TrackEntity>>? = null
 
     private val listener = object : Player.Listener {
@@ -97,17 +101,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     init {
-        connectToService()
         viewModelScope.launch {
             while (isActive) {
                 controller?.let { player ->
                     if (player.mediaItemCount > 0) {
-                        _player.update {
-                            it.copy(
-                                positionMs = player.currentPosition.coerceAtLeast(0L),
-                                durationMs = player.duration.takeIf { value -> value > 0 }
-                                    ?: it.durationMs,
-                            )
+                        runCatching {
+                            _player.update {
+                                it.copy(
+                                    positionMs = player.currentPosition.coerceAtLeast(0L),
+                                    durationMs = player.duration.takeIf { value -> value > 0 }
+                                        ?: it.durationMs,
+                                )
+                            }
                         }
                     }
                 }
@@ -116,19 +121,50 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * Conecta ao serviço de mídia apenas quando necessário.
+     *
+     * A abertura do app não cria mais o player em segundo plano: isso evita
+     * travar a primeira tela em aparelhos lentos e deixa a biblioteca abrir
+     * na hora. Se já houver uma sessão ativa, a Activity pede a reconexão.
+     */
+    fun ensureController() {
+        connectToService()
+    }
+
+    /** `true` quando o serviço de reprodução já está vivo (ex.: tocando em segundo plano). */
+    fun isPlaybackServiceRunning(): Boolean {
+        val manager = appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            ?: return false
+        @Suppress("DEPRECATION")
+        return manager.getRunningServices(Int.MAX_VALUE).any { info ->
+            info.service.packageName == appContext.packageName &&
+                info.service.className == PlaybackService::class.java.name
+        }
+    }
+
     private fun connectToService() {
+        if (controller != null || connecting) return
+        connecting = true
         val token = SessionToken(
             appContext,
             ComponentName(appContext, PlaybackService::class.java),
         )
-        val future = MediaController.Builder(appContext, token).buildAsync()
+        val future = runCatching {
+            MediaController.Builder(appContext, token).buildAsync()
+        }.getOrNull()
+        if (future == null) {
+            connecting = false
+            return
+        }
         controllerFuture = future
         future.addListener(
             {
+                connecting = false
                 val connected = runCatching { future.get() }.getOrNull() ?: return@addListener
                 controller = connected
                 connected.addListener(listener)
-                sync(connected)
+                runCatching { sync(connected) }
                 pendingPlayback?.let { (track, queue) ->
                     pendingPlayback = null
                     playTrack(track, queue)
@@ -139,23 +175,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun sync(player: Player) {
-        val item = player.currentMediaItem
-        val metadata = item?.mediaMetadata
-        _player.value = PlayerUiState(
-            hasMedia = player.mediaItemCount > 0,
-            isPlaying = player.isPlaying,
-            title = metadata?.title?.toString().orEmpty(),
-            artist = metadata?.artist?.toString().orEmpty(),
-            album = metadata?.albumTitle?.toString().orEmpty(),
-            albumId = metadata?.extras?.getLong(KEY_ALBUM_ID) ?: -1L,
-            positionMs = player.currentPosition.coerceAtLeast(0L),
-            durationMs = player.duration.takeIf { value -> value > 0 }
-                ?: metadata?.extras?.getLong(KEY_DURATION)
-                ?: 0L,
-            shuffle = player.shuffleModeEnabled,
-            repeatMode = player.repeatMode,
-            currentTrackId = item?.mediaId?.toLongOrNull(),
-        )
+        runCatching {
+            val item = player.currentMediaItem
+            val metadata = item?.mediaMetadata
+            _player.value = PlayerUiState(
+                hasMedia = player.mediaItemCount > 0,
+                isPlaying = player.isPlaying,
+                title = metadata?.title?.toString().orEmpty(),
+                artist = metadata?.artist?.toString().orEmpty(),
+                album = metadata?.albumTitle?.toString().orEmpty(),
+                albumId = metadata?.extras?.getLong(KEY_ALBUM_ID) ?: -1L,
+                positionMs = player.currentPosition.coerceAtLeast(0L),
+                durationMs = player.duration.takeIf { value -> value > 0 }
+                    ?: metadata?.extras?.getLong(KEY_DURATION)
+                    ?: 0L,
+                shuffle = player.shuffleModeEnabled,
+                repeatMode = player.repeatMode,
+                currentTrackId = item?.mediaId?.toLongOrNull(),
+            )
+        }.onFailure { error ->
+            Log.w(TAG, "Não foi possível ler o estado do player", error)
+        }
     }
 
     fun setPermission(granted: Boolean) {
@@ -168,6 +208,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             try {
                 repository.refresh()
+            } catch (error: Exception) {
+                // Uma biblioteca grande ou um provedor instável não pode
+                // derrubar o app; o cache anterior continua aparecendo.
+                Log.w(TAG, "Falha ao atualizar a biblioteca", error)
             } finally {
                 refreshing = false
             }
@@ -190,6 +234,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val player = controller
         if (player == null) {
             pendingPlayback = track to queue
+            ensureController()
             return
         }
         val index = queue.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
@@ -280,6 +325,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     companion object {
+        private const val TAG = "PedradaPlayer"
         private const val KEY_ALBUM_ID = "pedrada.album_id"
         private const val KEY_DURATION = "pedrada.duration"
     }

@@ -2628,11 +2628,15 @@ impl eframe::App for PedradaApp {
 /// Abre a janela principal.
 pub fn run(initial_folder: Option<PathBuf>) -> eframe::Result {
     let title = format!("Pedrada Player {APP_VERSION}");
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([WINDOW_WIDTH, WINDOW_HEIGHT])
+        .with_min_inner_size([WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT])
+        .with_title(title.clone());
+    if let Some(icon) = window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([WINDOW_WIDTH, WINDOW_HEIGHT])
-            .with_min_inner_size([WINDOW_MIN_WIDTH, WINDOW_MIN_HEIGHT])
-            .with_title(title.clone()),
+        viewport,
         ..Default::default()
     };
 
@@ -2641,6 +2645,21 @@ pub fn run(initial_folder: Option<PathBuf>) -> eframe::Result {
         options,
         Box::new(move |cc| Ok(Box::new(PedradaApp::new(cc, initial_folder)))),
     )
+}
+
+/// Ícone da janela, usando a mesma marca do aplicativo Android.
+fn window_icon() -> Option<Arc<egui::IconData>> {
+    let bytes = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../assets/logo.png"
+    ));
+    let image = image::load_from_memory(bytes).ok()?.into_rgba8();
+    let (width, height) = image.dimensions();
+    Some(Arc::new(egui::IconData {
+        rgba: image.into_raw(),
+        width,
+        height,
+    }))
 }
 
 #[cfg(test)]

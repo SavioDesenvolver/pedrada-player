@@ -56,6 +56,15 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        // Reconecta apenas se já existe uma sessão tocando em segundo plano;
+        // abrir o app nunca inicia o serviço de mídia.
+        if (viewModel.isPlaybackServiceRunning()) {
+            viewModel.ensureController()
+        }
+    }
+
     private fun ensurePermissions() {
         if (hasMediaPermission()) {
             viewModel.setPermission(true)

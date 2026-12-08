@@ -2,8 +2,10 @@ package com.pedrada.player.data
 
 import android.content.ContentUris
 import android.content.Context
+import android.database.Cursor
 import android.os.Build
 import android.provider.MediaStore
+import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -12,6 +14,10 @@ import kotlinx.coroutines.withContext
  *
  * Usar o índice do sistema evita varrer pastas e faz músicas adicionadas por
  * outros apps aparecerem na próxima atualização da biblioteca.
+ *
+ * A leitura é defensiva: alguns aparelhos expõem colunas diferentes ou
+ * devolvem linhas incompletas. Nesses casos a faixa é ignorada e o cache
+ * anterior continua valendo, em vez de derrubar o aplicativo.
  */
 class MusicScanner(private val context: Context) {
 
@@ -52,46 +58,65 @@ class MusicScanner(private val context: Context) {
                 "${MediaStore.Audio.Media.ALBUM} COLLATE NOCASE, " +
                     "${MediaStore.Audio.Media.TRACK}, ${MediaStore.Audio.Media.TITLE} COLLATE NOCASE",
             )?.use { cursor ->
-                val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
-                val titleColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
-                val artistColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
-                val albumColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
-                val albumIdColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM_ID)
-                val genreColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.GENRE)
-                val durationColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
-                val trackColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TRACK)
-                val yearColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.YEAR)
-                val addedColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATE_ADDED)
-                val nameColumn = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DISPLAY_NAME)
+                val idColumn = cursor.getColumnIndex(MediaStore.Audio.Media._ID)
+                if (idColumn < 0) return@withContext null
 
                 while (cursor.moveToNext()) {
                     val id = cursor.getLong(idColumn)
-                    val albumId = cursor.getLong(albumIdColumn)
-                    val fileName = cursor.getString(nameColumn).orEmpty()
+                    val fileName = cursor.stringOrNull(MediaStore.Audio.Media.DISPLAY_NAME).orEmpty()
+                    val title = cursor.stringOrNull(MediaStore.Audio.Media.TITLE)
+                        ?.takeIf { it.isNotBlank() }
+                        ?: fileName.substringBeforeLast('.').ifBlank { "Faixa $id" }
+                    val artist = cursor.stringOrNull(MediaStore.Audio.Media.ARTIST)
+                        ?.cleanArtist()
+                        ?: "Artista desconhecido"
+                    val album = cursor.stringOrNull(MediaStore.Audio.Media.ALBUM)
+                        ?.takeIf { it.isNotBlank() }
+                        ?: "Álbum desconhecido"
+
                     tracks += TrackEntity(
                         id = id,
                         uri = ContentUris.withAppendedId(collection, id).toString(),
-                        title = cursor.getString(titleColumn)?.takeIf { it.isNotBlank() }
-                            ?: fileName.substringBeforeLast('.'),
-                        artist = cursor.getString(artistColumn)?.cleanArtist() ?: "Artista desconhecido",
-                        album = cursor.getString(albumColumn)?.takeIf { it.isNotBlank() }
-                            ?: "Álbum desconhecido",
-                        albumId = albumId,
-                        genre = cursor.getString(genreColumn).orEmpty(),
-                        durationMs = cursor.getLong(durationColumn),
+                        title = title,
+                        artist = artist,
+                        album = album,
+                        albumId = cursor.longOrZero(MediaStore.Audio.Media.ALBUM_ID),
+                        genre = cursor.stringOrNull(MediaStore.Audio.Media.GENRE).orEmpty(),
+                        durationMs = cursor.longOrZero(MediaStore.Audio.Media.DURATION),
                         // O MediaStore usa "faixa * 1000 + disco".
-                        trackNumber = (cursor.getInt(trackColumn) / 1000).coerceAtLeast(0),
-                        year = cursor.getInt(yearColumn),
-                        dateAdded = cursor.getLong(addedColumn),
+                        trackNumber = (cursor.intOrZero(MediaStore.Audio.Media.TRACK) / 1000)
+                            .coerceAtLeast(0),
+                        year = cursor.intOrZero(MediaStore.Audio.Media.YEAR),
+                        dateAdded = cursor.longOrZero(MediaStore.Audio.Media.DATE_ADDED),
                         fileName = fileName,
                     )
                 }
             }
-        } catch (_: SecurityException) {
+        } catch (error: SecurityException) {
+            return@withContext null
+        } catch (error: Exception) {
+            // Coluna ausente, linha corrompida ou provedor instável: mantém o
+            // cache anterior em vez de encerrar o app.
+            Log.w(TAG, "Falha ao ler o MediaStore; mantendo a biblioteca salva", error)
             return@withContext null
         }
 
         tracks
+    }
+
+    private fun Cursor.stringOrNull(column: String): String? {
+        val index = getColumnIndex(column)
+        return if (index < 0 || isNull(index)) null else getString(index)
+    }
+
+    private fun Cursor.longOrZero(column: String): Long {
+        val index = getColumnIndex(column)
+        return if (index < 0 || isNull(index)) 0L else getLong(index)
+    }
+
+    private fun Cursor.intOrZero(column: String): Int {
+        val index = getColumnIndex(column)
+        return if (index < 0 || isNull(index)) 0 else getInt(index)
     }
 
     private fun String.cleanArtist(): String =
@@ -100,4 +125,8 @@ class MusicScanner(private val context: Context) {
         } else {
             this
         }
+
+    private companion object {
+        const val TAG = "PedradaScanner"
+    }
 }

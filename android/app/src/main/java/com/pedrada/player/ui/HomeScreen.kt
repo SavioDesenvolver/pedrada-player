@@ -3,6 +3,7 @@ package com.pedrada.player.ui
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -77,6 +78,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -89,6 +91,7 @@ import coil.compose.SubcomposeAsyncImage
 import coil.request.ImageRequest
 import com.pedrada.player.MainViewModel
 import com.pedrada.player.PlayerUiState
+import com.pedrada.player.R
 import com.pedrada.player.data.AlbumGroup
 import com.pedrada.player.data.TrackEntity
 import com.pedrada.player.data.albumArtUri
@@ -270,15 +273,14 @@ private fun Header(
         Box(
             modifier = Modifier
                 .size(40.dp)
-                .clip(CircleShape)
-                .background(PedradaColors.Accent.copy(alpha = 0.15f)),
+                .clip(RoundedCornerShape(10.dp)),
             contentAlignment = Alignment.Center,
         ) {
-            Icon(
-                imageVector = Icons.Rounded.MusicNote,
-                contentDescription = null,
-                tint = PedradaColors.Accent,
-                modifier = Modifier.size(22.dp),
+            Image(
+                painter = painterResource(id = R.drawable.logo),
+                contentDescription = "Pedrada Player",
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Crop,
             )
         }
         Spacer(Modifier.width(12.dp))

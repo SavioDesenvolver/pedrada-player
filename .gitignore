@@ -48,6 +48,9 @@ pedrada_downloads/
 *.webp
 *.png
 !docs/*.png
+# Marca usada nos builds (o desktop embute o logo em tempo de compilação)
+!assets/logo.png
+!android/app/src/main/res/**/*.png
 
 # Sistema
 .DS_Store
