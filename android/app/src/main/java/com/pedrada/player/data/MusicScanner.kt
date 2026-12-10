@@ -44,8 +44,10 @@ class MusicScanner(private val context: Context) {
         )
 
         val selection = buildString {
-            append(MediaStore.Audio.Media.IS_MUSIC).append(" != 0")
-            append(" AND ").append(MediaStore.Audio.Media.DURATION).append(" > 1000")
+            // Não exige IS_MUSIC: aparelhos e apps de origem variam, e muitas
+            // músicas reais ficam marcadas como "não música". Também aceita
+            // duração desconhecida (0), filtrando só efeitos muito curtos abaixo.
+            append(MediaStore.Audio.Media._ID).append(" > 0")
         }
 
         val tracks = ArrayList<TrackEntity>()
@@ -63,6 +65,10 @@ class MusicScanner(private val context: Context) {
 
                 while (cursor.moveToNext()) {
                     val id = cursor.getLong(idColumn)
+                    val durationMs = cursor.longOrZero(MediaStore.Audio.Media.DURATION)
+                    // Ignora bipes/efeitos muito curtos, mas mantém duração 0
+                    // (arquivo sem metadados) para não esconder músicas.
+                    if (durationMs in 1..999) continue
                     val fileName = cursor.stringOrNull(MediaStore.Audio.Media.DISPLAY_NAME).orEmpty()
                     val title = cursor.stringOrNull(MediaStore.Audio.Media.TITLE)
                         ?.takeIf { it.isNotBlank() }
@@ -82,7 +88,7 @@ class MusicScanner(private val context: Context) {
                         album = album,
                         albumId = cursor.longOrZero(MediaStore.Audio.Media.ALBUM_ID),
                         genre = cursor.stringOrNull(MediaStore.Audio.Media.GENRE).orEmpty(),
-                        durationMs = cursor.longOrZero(MediaStore.Audio.Media.DURATION),
+                        durationMs = durationMs,
                         // O MediaStore usa "faixa * 1000 + disco".
                         trackNumber = (cursor.intOrZero(MediaStore.Audio.Media.TRACK) / 1000)
                             .coerceAtLeast(0),

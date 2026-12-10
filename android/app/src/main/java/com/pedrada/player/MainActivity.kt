@@ -1,6 +1,7 @@
 package com.pedrada.player
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -34,6 +35,19 @@ class MainActivity : ComponentActivity() {
     private val requestNotifications =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { /* opcional */ }
 
+    private val pickMusicFolder =
+        registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+            if (uri == null) return@registerForActivityResult
+            runCatching {
+                contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
+            viewModel.setMusicFolder(uri)
+            viewModel.refreshLibrary(userInitiated = true)
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -42,6 +56,7 @@ class MainActivity : ComponentActivity() {
                 HomeScreen(
                     viewModel = viewModel,
                     onRequestPermission = { requestMediaAccess.launch(mediaPermission) },
+                    onPickFolder = { pickMusicFolder.launch(null) },
                 )
             }
         }
@@ -52,6 +67,8 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         if (hasMediaPermission()) {
             viewModel.setPermission(true)
+            viewModel.refreshLibrary()
+        } else if (viewModel.hasMusicFolder) {
             viewModel.refreshLibrary()
         }
     }
@@ -70,7 +87,8 @@ class MainActivity : ComponentActivity() {
             viewModel.setPermission(true)
             viewModel.refreshLibrary()
             requestNotificationPermission()
-        } else {
+        } else if (!viewModel.hasMusicFolder) {
+            // Quem já escolheu uma pasta não precisa ser incomodado de novo.
             requestMediaAccess.launch(mediaPermission)
         }
     }

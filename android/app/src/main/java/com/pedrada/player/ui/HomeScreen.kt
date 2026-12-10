@@ -34,6 +34,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Album
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.MusicNote
@@ -102,6 +103,7 @@ import java.text.Normalizer
 fun HomeScreen(
     viewModel: MainViewModel,
     onRequestPermission: () -> Unit,
+    onPickFolder: () -> Unit,
 ) {
     val tracks by viewModel.tracks.collectAsStateWithLifecycle()
     val albums by viewModel.albums.collectAsStateWithLifecycle()
@@ -144,11 +146,13 @@ fun HomeScreen(
                 player = player,
                 search = viewModel.search,
                 permissionGranted = viewModel.permissionGranted,
+                hasMusicFolder = viewModel.hasMusicFolder,
                 refreshing = viewModel.refreshing,
                 modifier = Modifier.padding(padding),
                 onSearchChange = viewModel::updateSearch,
-                onRefresh = viewModel::refreshLibrary,
+                onRefresh = { viewModel.refreshLibrary(userInitiated = true) },
                 onRequestPermission = onRequestPermission,
+                onPickFolder = onPickFolder,
                 onPlayTrack = { track, queue -> viewModel.playTrack(track, queue) },
                 onOpenAlbum = { album -> viewModel.openAlbum(album) },
             )
@@ -180,11 +184,13 @@ private fun LibraryScreen(
     player: PlayerUiState,
     search: String,
     permissionGranted: Boolean,
+    hasMusicFolder: Boolean,
     refreshing: Boolean,
     modifier: Modifier = Modifier,
     onSearchChange: (String) -> Unit,
     onRefresh: () -> Unit,
     onRequestPermission: () -> Unit,
+    onPickFolder: () -> Unit,
     onPlayTrack: (TrackEntity, List<TrackEntity>) -> Unit,
     onOpenAlbum: (AlbumGroup) -> Unit,
 ) {
@@ -198,16 +204,17 @@ private fun LibraryScreen(
             albumCount = albums.size,
             refreshing = refreshing,
             onRefresh = onRefresh,
+            onPickFolder = onPickFolder,
         )
         SearchField(value = search, onValueChange = onSearchChange)
         SegmentedTabs(selected = tab, onSelect = { tab = it })
         Spacer(Modifier.height(4.dp))
 
         when {
-            !permissionGranted -> EmptyState(
+            !permissionGranted && !hasMusicFolder -> EmptyState(
                 icon = Icons.Rounded.LibraryMusic,
                 title = "Acesso à biblioteca",
-                message = "O Pedrada Player precisa ler os áudios do aparelho para montar seus álbuns. A biblioteca fica salva e não precisa ser adicionada toda vez.",
+                message = "O Pedrada Player precisa ler os áudios do aparelho para montar seus álbuns. Você também pode escolher a pasta onde estão suas músicas.",
                 actionLabel = "Permitir acesso",
                 onAction = onRequestPermission,
             )
@@ -220,11 +227,11 @@ private fun LibraryScreen(
             }
 
             tracks.isEmpty() -> EmptyState(
-                icon = Icons.Rounded.MusicNote,
+                icon = Icons.Rounded.FolderOpen,
                 title = "Nenhuma música encontrada",
-                message = "Adicione arquivos de áudio ao aparelho e atualize a biblioteca.",
-                actionLabel = "Procurar músicas",
-                onAction = onRefresh,
+                message = "Adicione áudios ao aparelho ou escolha a pasta onde estão suas músicas. A pasta escolhida fica salva para as próximas vezes.",
+                actionLabel = "Escolher pasta de músicas",
+                onAction = onPickFolder,
             )
 
             tab == 0 && visibleTracks.isEmpty() -> EmptyState(
@@ -263,6 +270,7 @@ private fun Header(
     albumCount: Int,
     refreshing: Boolean,
     onRefresh: () -> Unit,
+    onPickFolder: () -> Unit,
 ) {
     Row(
         modifier = Modifier
@@ -295,6 +303,13 @@ private fun Header(
                 text = "$trackCount músicas · $albumCount álbuns",
                 color = PedradaColors.Muted,
                 fontSize = 12.sp,
+            )
+        }
+        IconButton(onClick = onPickFolder) {
+            Icon(
+                imageVector = Icons.Rounded.FolderOpen,
+                contentDescription = "Escolher pasta de músicas",
+                tint = PedradaColors.Muted,
             )
         }
         IconButton(onClick = onRefresh, enabled = !refreshing) {

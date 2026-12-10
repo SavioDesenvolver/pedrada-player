@@ -18,19 +18,24 @@ data class AlbumGroup(
 class MusicRepository(
     private val dao: TrackDao,
     private val scanner: MusicScanner,
+    private val folderScanner: FolderScanner,
 ) {
     val tracks: Flow<List<TrackEntity>> = dao.observeAll()
 
     val albums: Flow<List<AlbumGroup>> = tracks.map { list -> groupAlbums(list) }
 
     /**
-     * Atualiza o cache local com o MediaStore.
+     * Atualiza o cache local com o MediaStore e com a pasta escolhida.
      *
-     * Retorna `false` quando não há permissão; nesse caso o cache anterior é
-     * mantido, para a biblioteca não sumir.
+     * Retorna `false` quando não há permissão e nenhuma pasta foi autorizada;
+     * nesse caso o cache anterior é mantido, para a biblioteca não sumir.
      */
     suspend fun refresh(): Boolean {
-        val scanned = scanner.scan() ?: return false
+        val media = scanner.scan() // null quando falta permissão de áudio
+        val folder = folderScanner.scan()
+        if (media == null && folder.isEmpty()) return false
+
+        val scanned = dedupe(media.orEmpty() + folder)
         if (scanned.isEmpty()) {
             dao.clear()
             return true
@@ -44,9 +49,32 @@ class MusicRepository(
         return true
     }
 
+    /** Guarda (ou limpa) a pasta de músicas autorizada pelo usuário. */
+    fun saveFolder(uri: android.net.Uri?) = folderScanner.saveFolder(uri)
+
+    fun hasMusicFolder(): Boolean = folderScanner.savedFolder() != null
+
     suspend fun trackCount(): Int = dao.count()
 
     companion object {
+        /**
+         * Remove duplicatas quando o mesmo arquivo aparece no MediaStore e na
+         * pasta escolhida. O MediaStore vem primeiro, então fica com a capa.
+         */
+        private fun dedupe(list: List<TrackEntity>): List<TrackEntity> {
+            val seen = HashSet<String>()
+            val result = ArrayList<TrackEntity>(list.size)
+            for (track in list) {
+                if (track.fileName.isBlank()) {
+                    result += track
+                    continue
+                }
+                val key = track.fileName.lowercase() + "|" + (track.durationMs / 1000)
+                if (seen.add(key)) result += track
+            }
+            return result
+        }
+
         fun groupAlbums(tracks: List<TrackEntity>): List<AlbumGroup> =
             tracks.groupBy { albumKey(it) }
                 .map { (_, list) ->
@@ -78,5 +106,9 @@ class MusicRepository(
 /** Cria o repositório único do processo. */
 fun buildRepository(context: Context): MusicRepository {
     val database = PedradaDatabase.build(context)
-    return MusicRepository(database.trackDao(), MusicScanner(context))
+    return MusicRepository(
+        dao = database.trackDao(),
+        scanner = MusicScanner(context),
+        folderScanner = FolderScanner(context),
+    )
 }

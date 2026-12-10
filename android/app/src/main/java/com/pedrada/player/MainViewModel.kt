@@ -4,8 +4,10 @@ import android.app.ActivityManager
 import android.app.Application
 import android.content.ComponentName
 import android.content.Context
+import android.net.Uri
 import android.os.Bundle
 import android.util.Log
+import android.widget.Toast
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -86,12 +88,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     var permissionGranted by mutableStateOf(false)
         private set
 
+    var hasMusicFolder by mutableStateOf(repository.hasMusicFolder())
+        private set
+
     var refreshing by mutableStateOf(false)
         private set
 
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var controller: MediaController? = null
     private var connecting = false
+    private var refreshQueued = false
     private var pendingPlayback: Pair<TrackEntity, List<TrackEntity>>? = null
 
     private val listener = object : Player.Listener {
@@ -202,12 +208,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         permissionGranted = granted
     }
 
-    fun refreshLibrary() {
-        if (refreshing) return
+    /** Define a pasta de músicas escolhida pelo usuário e atualiza a biblioteca. */
+    fun setMusicFolder(uri: Uri?) {
+        repository.saveFolder(uri)
+        hasMusicFolder = uri != null
+    }
+
+    fun refreshLibrary(userInitiated: Boolean = false) {
+        if (refreshing) {
+            // Não perde um pedido feito enquanto a varredura anterior termina
+            // (ex.: usuário escolhe a pasta logo depois de abrir o app).
+            refreshQueued = refreshQueued || userInitiated
+            return
+        }
         refreshing = true
         viewModelScope.launch {
+            var outcome: Boolean? = null
             try {
-                repository.refresh()
+                outcome = repository.refresh()
             } catch (error: Exception) {
                 // Uma biblioteca grande ou um provedor instável não pode
                 // derrubar o app; o cache anterior continua aparecendo.
@@ -215,7 +233,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } finally {
                 refreshing = false
             }
+            if (userInitiated && !refreshQueued) showRefreshFeedback(outcome)
+            if (refreshQueued) {
+                refreshQueued = false
+                refreshLibrary(userInitiated)
+            }
         }
+    }
+
+    /**
+     * Explica o resultado da atualização. Sem isso, tocar em "Procurar músicas"
+     * quando nada aparece dava a impressão de que o botão não funcionava.
+     */
+    private suspend fun showRefreshFeedback(outcome: Boolean?) {
+        val message = when {
+            outcome == null -> "Não foi possível atualizar a biblioteca. Tente novamente."
+            !outcome -> "Permita o acesso aos áudios ou escolha uma pasta de músicas."
+            else -> {
+                val count = runCatching { repository.trackCount() }.getOrDefault(0)
+                if (count == 0) {
+                    "Nenhuma música encontrada. Toque em \"Escolher pasta\" ou adicione áudios ao aparelho."
+                } else {
+                    "$count ${if (count == 1) "música encontrada" else "músicas encontradas"}."
+                }
+            }
+        }
+        Toast.makeText(appContext, message, Toast.LENGTH_LONG).show()
     }
 
     fun updateSearch(value: String) {

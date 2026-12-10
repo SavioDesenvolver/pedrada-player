@@ -380,6 +380,9 @@ O app Android fica em `android/` e usa **Kotlin + Jetpack Compose + Media3**:
 - 📚 **Biblioteca persistida**: as faixas são lidas do MediaStore e guardadas em
   um banco Room. Ao abrir o app, músicas e álbuns já estão lá — não é preciso
   adicionar pasta toda vez. Arquivos novos entram ao atualizar (⟳) ou voltar ao app.
+- 📂 **Pasta própria**: se o sistema não indexar seus áudios, toque no ícone de
+  pasta (ou em “Escolher pasta de músicas”) e autorize a pasta onde eles estão.
+  A escolha fica salva e é lida junto com o MediaStore.
 - 🎧 **Reprodução em segundo plano**: o `MediaSessionService` com ExoPlayer
   continua tocando com a tela bloqueada ou o app minimizado, com controles na
   notificação, na tela de bloqueio e em fones Bluetooth.
