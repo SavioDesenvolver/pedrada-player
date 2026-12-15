@@ -384,8 +384,13 @@ O app Android fica em `android/` e usa **Kotlin + Jetpack Compose + Media3**:
   pasta (ou em “Escolher pasta de músicas”) e autorize a pasta onde eles estão.
   A escolha fica salva e é lida junto com o MediaStore.
 - 🔔 **Atualização pelo app**: ao abrir, o app consulta a última release no GitHub
-  e, se houver versão nova, pergunta se pode baixar e instalar. Sem internet, a
-  verificação falha em silêncio e o app abre normalmente.
+  e, se houver versão nova, pergunta se pode baixar e instalar. Com o app fechado,
+  a verificação continua a cada hora e avisa por notificação, com as opções
+  **Atualizar agora** e **Mais tarde**. Sem internet, a verificação falha em
+  silêncio e o app abre normalmente.
+- 🖼️ **Capas de álbum**: lidas da arte embutida no arquivo ou do thumbnail oficial
+  do MediaStore, funcionando também em Android recente, onde a URI antiga de
+  capa deixou de ser acessível ao app.
 - 🎧 **Reprodução em segundo plano**: o `MediaSessionService` com ExoPlayer
   continua tocando com a tela bloqueada ou o app minimizado, com controles na
   notificação, na tela de bloqueio e em fones Bluetooth.

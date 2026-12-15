@@ -1,5 +1,6 @@
 package com.pedrada.player.ui
 
+import android.graphics.Bitmap
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
@@ -71,6 +72,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -78,6 +80,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -90,11 +93,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.Player
-import coil.compose.SubcomposeAsyncImage
-import coil.request.ImageRequest
 import com.pedrada.player.MainViewModel
 import com.pedrada.player.PlayerUiState
 import com.pedrada.player.R
+import com.pedrada.player.data.AlbumArtLoader
 import com.pedrada.player.data.AlbumGroup
 import com.pedrada.player.data.TrackEntity
 import com.pedrada.player.data.albumArtUri
@@ -594,6 +596,7 @@ private fun TrackRow(
             modifier = Modifier.size(46.dp),
             corner = 8.dp,
             iconSize = 18.dp,
+            audioUri = track.contentUri,
         )
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
@@ -655,6 +658,7 @@ private fun AlbumCard(album: AlbumGroup, onClick: () -> Unit) {
                 .aspectRatio(1f),
             corner = 12.dp,
             iconSize = 38.dp,
+            audioUri = album.tracks.firstOrNull()?.contentUri,
         )
         Spacer(Modifier.height(8.dp))
         Text(
@@ -792,6 +796,7 @@ private fun AlbumDetailScreen(
                         modifier = Modifier.size(124.dp),
                         corner = 16.dp,
                         iconSize = 40.dp,
+                        audioUri = album.tracks.firstOrNull()?.contentUri,
                     )
                     Spacer(Modifier.width(16.dp))
                     Column(Modifier.weight(1f)) {
@@ -881,6 +886,7 @@ private fun MiniPlayer(
         ) {
             AlbumArt(
                 uri = albumArtUri(player.albumId),
+                audioUri = player.currentTrackUri,
                 modifier = Modifier.size(48.dp),
                 corner = 10.dp,
                 iconSize = 18.dp,
@@ -1003,6 +1009,7 @@ private fun FullPlayerSheet(
             Spacer(Modifier.height(8.dp))
             AlbumArt(
                 uri = albumArtUri(player.albumId),
+                audioUri = player.currentTrackUri,
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(1f),
@@ -1149,24 +1156,25 @@ fun AlbumArt(
     modifier: Modifier = Modifier,
     corner: Dp = 12.dp,
     iconSize: Dp = 24.dp,
+    audioUri: Uri? = null,
 ) {
+    val context = LocalContext.current
+    val bitmap by produceState<Bitmap?>(null, uri, audioUri) {
+        value = AlbumArtLoader.load(context, uri, audioUri)
+    }
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(corner))
             .background(PedradaColors.Hover),
         contentAlignment = Alignment.Center,
     ) {
-        if (uri != null) {
-            SubcomposeAsyncImage(
-                model = ImageRequest.Builder(LocalContext.current)
-                    .data(uri)
-                    .crossfade(200)
-                    .build(),
+        val image = bitmap
+        if (image != null) {
+            Image(
+                bitmap = image.asImageBitmap(),
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
-                loading = { CoverPlaceholder(iconSize) },
-                error = { CoverPlaceholder(iconSize) },
             )
         } else {
             CoverPlaceholder(iconSize)

@@ -21,11 +21,13 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
 import com.pedrada.player.data.AlbumGroup
+import com.pedrada.player.data.AlbumArtLoader
 import com.pedrada.player.data.MusicRepository
 import com.pedrada.player.data.TrackEntity
 import com.pedrada.player.playback.PlaybackService
 import com.pedrada.player.update.UpdateChecker
 import com.pedrada.player.update.UpdateInfo
+import com.pedrada.player.update.UpdateNotifier
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -49,6 +51,7 @@ data class PlayerUiState(
     val shuffle: Boolean = false,
     val repeatMode: Int = Player.REPEAT_MODE_OFF,
     val currentTrackId: Long? = null,
+    val currentTrackUri: Uri? = null,
 ) {
     val progress: Float
         get() = if (durationMs > 0) {
@@ -115,6 +118,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val installRequest: StateFlow<File?> = _installRequest.asStateFlow()
 
     private var updateChecked = false
+    private var updateChecking = false
+    private var autoDownloadVersion: String? = null
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var controller: MediaController? = null
     private var connecting = false
@@ -219,6 +224,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 shuffle = player.shuffleModeEnabled,
                 repeatMode = player.repeatMode,
                 currentTrackId = item?.mediaId?.toLongOrNull(),
+                currentTrackUri = item?.localConfiguration?.uri,
             )
         }.onFailure { error ->
             Log.w(TAG, "Não foi possível ler o estado do player", error)
@@ -236,6 +242,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshLibrary(userInitiated: Boolean = false) {
+        AlbumArtLoader.clearMissing()
         if (refreshing) {
             // Não perde um pedido feito enquanto a varredura anterior termina
             // (ex.: usuário escolhe a pasta logo depois de abrir o app).
@@ -285,14 +292,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     /**
      * Consulta a última release do GitHub. Roda em segundo plano e falha em
      * silêncio (sem internet, rate limit etc.), então a abertura nunca trava.
+     *
+     * @param autoDownloadVersion versão pedida pela notificação ("Atualizar
+     * agora"); ao encontrá-la, o download começa sem precisar de outro toque.
+     * @param force refaz a consulta mesmo que já tenha sido feita nesta sessão.
      */
-    fun checkForUpdates() {
-        if (updateChecked) return
+    fun checkForUpdates(autoDownloadVersion: String? = null, force: Boolean = false) {
+        if (autoDownloadVersion != null) this.autoDownloadVersion = autoDownloadVersion
+
+        val known = pendingUpdate
+        if (known != null) {
+            val requested = this.autoDownloadVersion
+            this.autoDownloadVersion = null
+            if (known.version == requested) downloadUpdate()
+            return
+        }
+        if (updateChecking) return
+        if (!force && updateChecked && this.autoDownloadVersion == null) return
+
         updateChecked = true
+        updateChecking = true
         viewModelScope.launch {
-            val info = updateChecker.check(currentVersion) ?: return@launch
-            if (info.version == updateChecker.skippedVersion) return@launch
-            pendingUpdate = info
+            try {
+                val info = updateChecker.check(currentVersion)
+                if (info != null && info.version != updateChecker.skippedVersion) {
+                    pendingUpdate = info
+                    if (info.version == this@MainViewModel.autoDownloadVersion) {
+                        this@MainViewModel.autoDownloadVersion = null
+                        downloadUpdate()
+                    }
+                }
+            } finally {
+                updateChecking = false
+                this@MainViewModel.autoDownloadVersion = null
+            }
         }
     }
 
@@ -302,6 +335,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (updateDownloading) return
         updateDownloading = true
         updateError = null
+        UpdateNotifier.cancel(appContext)
         viewModelScope.launch {
             try {
                 val apk = updateChecker.download(info)
@@ -322,12 +356,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         pendingUpdate?.let { updateChecker.skipVersion(it.version) }
         pendingUpdate = null
         updateError = null
+        UpdateNotifier.cancel(appContext)
     }
 
     /** Fecha o diálogo sem ignorar a versão (ex.: depois de uma falha). */
     fun dismissUpdate() {
         pendingUpdate = null
         updateError = null
+        UpdateNotifier.cancel(appContext)
     }
 
     fun consumeInstall() {

@@ -20,6 +20,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.pedrada.player.ui.HomeScreen
 import com.pedrada.player.ui.theme.PedradaTheme
+import com.pedrada.player.update.UpdateNotifier
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -84,7 +85,33 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        viewModel.checkForUpdates()
+        if (savedInstanceState == null) {
+            handleUpdateIntent(intent)
+        } else {
+            viewModel.checkForUpdates()
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleUpdateIntent(intent)
+    }
+
+    /**
+     * A notificação de atualização abre o app com a versão desejada; o toque
+     * em "Atualizar agora" já dispara o download.
+     */
+    private fun handleUpdateIntent(intent: Intent?) {
+        val version = intent?.getStringExtra(UpdateNotifier.EXTRA_VERSION)
+        val autoDownload =
+            intent?.getBooleanExtra(UpdateNotifier.EXTRA_AUTO_DOWNLOAD, false) == true
+        viewModel.checkForUpdates(
+            autoDownloadVersion = if (autoDownload) version else null,
+            force = version != null,
+        )
+        intent?.removeExtra(UpdateNotifier.EXTRA_AUTO_DOWNLOAD)
+        intent?.removeExtra(UpdateNotifier.EXTRA_VERSION)
     }
 
     override fun onResume() {
@@ -117,11 +144,12 @@ class MainActivity : ComponentActivity() {
         if (hasMediaPermission()) {
             viewModel.setPermission(true)
             viewModel.refreshLibrary()
-            requestNotificationPermission()
         } else if (!viewModel.hasMusicFolder) {
             // Quem já escolheu uma pasta não precisa ser incomodado de novo.
             requestMediaAccess.launch(mediaPermission)
         }
+        // As notificações de atualização valem mesmo para quem usa só a pasta.
+        requestNotificationPermission()
     }
 
     private fun requestNotificationPermission() {
