@@ -24,6 +24,8 @@ import com.pedrada.player.data.AlbumGroup
 import com.pedrada.player.data.MusicRepository
 import com.pedrada.player.data.TrackEntity
 import com.pedrada.player.playback.PlaybackService
+import com.pedrada.player.update.UpdateChecker
+import com.pedrada.player.update.UpdateInfo
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -33,6 +35,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.File
 
 data class PlayerUiState(
     val hasMedia: Boolean = false,
@@ -60,6 +63,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val repository: MusicRepository =
         (application as PedradaApplication).repository
     private val appContext = application.applicationContext
+    private val updateChecker = UpdateChecker(appContext)
+
+    /** Versão instalada, mostrada no diálogo de atualização. */
+    val currentVersion: String = runCatching { installedVersion() }.getOrDefault("0")
 
     val tracks: StateFlow<List<TrackEntity>> = repository.tracks.stateIn(
         viewModelScope,
@@ -94,6 +101,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     var refreshing by mutableStateOf(false)
         private set
 
+    var pendingUpdate by mutableStateOf<UpdateInfo?>(null)
+        private set
+
+    var updateDownloading by mutableStateOf(false)
+        private set
+
+    var updateError by mutableStateOf<String?>(null)
+        private set
+
+    /** APK baixado, aguardando a Activity abrir o instalador. */
+    private val _installRequest = MutableStateFlow<File?>(null)
+    val installRequest: StateFlow<File?> = _installRequest.asStateFlow()
+
+    private var updateChecked = false
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var controller: MediaController? = null
     private var connecting = false
@@ -259,6 +280,64 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         Toast.makeText(appContext, message, Toast.LENGTH_LONG).show()
+    }
+
+    /**
+     * Consulta a última release do GitHub. Roda em segundo plano e falha em
+     * silêncio (sem internet, rate limit etc.), então a abertura nunca trava.
+     */
+    fun checkForUpdates() {
+        if (updateChecked) return
+        updateChecked = true
+        viewModelScope.launch {
+            val info = updateChecker.check(currentVersion) ?: return@launch
+            if (info.version == updateChecker.skippedVersion) return@launch
+            pendingUpdate = info
+        }
+    }
+
+    /** Baixa o APK da release para o cache e pede a instalação. */
+    fun downloadUpdate() {
+        val info = pendingUpdate ?: return
+        if (updateDownloading) return
+        updateDownloading = true
+        updateError = null
+        viewModelScope.launch {
+            try {
+                val apk = updateChecker.download(info)
+                pendingUpdate = null
+                _installRequest.value = apk
+            } catch (error: Exception) {
+                Log.w(TAG, "Falha ao baixar a atualização", error)
+                updateError =
+                    "Não foi possível baixar a atualização. Verifique sua conexão e tente de novo."
+            } finally {
+                updateDownloading = false
+            }
+        }
+    }
+
+    /** "Lembrar depois": ignora esta versão até sair uma mais nova. */
+    fun skipUpdate() {
+        pendingUpdate?.let { updateChecker.skipVersion(it.version) }
+        pendingUpdate = null
+        updateError = null
+    }
+
+    /** Fecha o diálogo sem ignorar a versão (ex.: depois de uma falha). */
+    fun dismissUpdate() {
+        pendingUpdate = null
+        updateError = null
+    }
+
+    fun consumeInstall() {
+        _installRequest.value = null
+    }
+
+    private fun installedVersion(): String {
+        @Suppress("DEPRECATION")
+        val info = appContext.packageManager.getPackageInfo(appContext.packageName, 0)
+        return info.versionName.orEmpty().ifBlank { "0" }
     }
 
     fun updateSearch(value: String) {

@@ -47,6 +47,7 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -62,6 +63,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -171,6 +173,94 @@ fun HomeScreen(
             onRepeat = viewModel::cycleRepeat,
         )
     }
+
+    val pendingUpdate = viewModel.pendingUpdate
+    if (pendingUpdate != null) {
+        UpdateDialog(
+            version = pendingUpdate.version,
+            currentVersion = viewModel.currentVersion,
+            downloading = viewModel.updateDownloading,
+            error = viewModel.updateError,
+            onUpdate = viewModel::downloadUpdate,
+            onLater = viewModel::skipUpdate,
+            onDismiss = viewModel::dismissUpdate,
+        )
+    }
+}
+
+/**
+ * Diálogo mostrado ao abrir o app quando o GitHub tem uma versão mais nova.
+ * "Lembrar depois" guarda a versão ignorada; se o download falhar, o usuário
+ * pode tentar de novo sem que a versão fique marcada como ignorada.
+ */
+@Composable
+private fun UpdateDialog(
+    version: String,
+    currentVersion: String,
+    downloading: Boolean,
+    error: String?,
+    onUpdate: () -> Unit,
+    onLater: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = {
+            if (!downloading) {
+                if (error == null) onLater() else onDismiss()
+            }
+        },
+        containerColor = PedradaColors.Panel,
+        titleContentColor = PedradaColors.Text,
+        textContentColor = PedradaColors.Muted,
+        title = {
+            Text(
+                text = if (error == null) "Atualização disponível" else "Não foi possível atualizar",
+                fontWeight = FontWeight.SemiBold,
+            )
+        },
+        text = {
+            Column {
+                Text(
+                    text = when {
+                        downloading -> "Baixando a versão $version…"
+                        error != null -> error
+                        else -> "A versão $version do Pedrada Player está disponível. " +
+                            "Você está na $currentVersion."
+                    },
+                    fontSize = 14.sp,
+                )
+                if (downloading) {
+                    Spacer(Modifier.height(16.dp))
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth(),
+                        color = PedradaColors.Accent,
+                        trackColor = PedradaColors.Background,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            if (!downloading) {
+                TextButton(onClick = onUpdate) {
+                    Text(
+                        text = if (error == null) "Atualizar" else "Tentar de novo",
+                        color = PedradaColors.Accent,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        },
+        dismissButton = {
+            if (!downloading) {
+                TextButton(onClick = if (error == null) onLater else onDismiss) {
+                    Text(
+                        text = if (error == null) "Lembrar depois" else "Fechar",
+                        color = PedradaColors.Muted,
+                    )
+                }
+            }
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------

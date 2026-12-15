@@ -383,6 +383,9 @@ O app Android fica em `android/` e usa **Kotlin + Jetpack Compose + Media3**:
 - 📂 **Pasta própria**: se o sistema não indexar seus áudios, toque no ícone de
   pasta (ou em “Escolher pasta de músicas”) e autorize a pasta onde eles estão.
   A escolha fica salva e é lida junto com o MediaStore.
+- 🔔 **Atualização pelo app**: ao abrir, o app consulta a última release no GitHub
+  e, se houver versão nova, pergunta se pode baixar e instalar. Sem internet, a
+  verificação falha em silêncio e o app abre normalmente.
 - 🎧 **Reprodução em segundo plano**: o `MediaSessionService` com ExoPlayer
   continua tocando com a tela bloqueada ou o app minimizado, com controles na
   notificação, na tela de bloqueio e em fones Bluetooth.
